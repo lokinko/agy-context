@@ -1,0 +1,17 @@
+{
+  "name": "antigravity-context-viewer-mcp-app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "scripts": {
+    "build": "node build.js",
+    "install-plugin": "node build.js && node install-plugin.js"
+  }
+}

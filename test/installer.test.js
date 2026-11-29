@@ -20,7 +20,7 @@ const {
 const { install } = require('../install');
 const { restore } = require('../restore');
 const { createLiveRequestHandler } = require('../live-host');
-const { assertRuntimeNodeVersion } = require('../cli');
+const { assertRuntimeNodeVersion, resolveAntigravityHostTarget, launchHostWithCdp } = require('../cli');
 
 describe('modular-installer, ASAR install/restore & live-host', () => {
   let tmpDir;
@@ -156,5 +156,46 @@ function createWindow(url, storageManager, options) {
     fs.writeFileSync(mockFile, 'stub');
     assert.equal(findAsarPath(customAppDir), mockFile);
     assert.equal(findAsarPath(mockFile), mockFile);
+  });
+
+  it('resolves macOS .app executable via Info.plist CFBundleExecutable or fallback and launches via open if needed', async () => {
+    const bundleRoot = path.join(tmpDir, 'Antigravity.app');
+    const macOsDir = path.join(bundleRoot, 'Contents', 'MacOS');
+    const resDir = path.join(bundleRoot, 'Contents', 'Resources');
+    fs.mkdirSync(macOsDir, { recursive: true });
+    fs.mkdirSync(resDir, { recursive: true });
+    const mockAsar = path.join(resDir, 'app.asar');
+    fs.writeFileSync(mockAsar, 'stub');
+
+    const plistPath = path.join(bundleRoot, 'Contents', 'Info.plist');
+    fs.writeFileSync(plistPath, '<plist><dict><key>CFBundleExecutable</key><string>CustomAG</string></dict></plist>');
+    const customExe = path.join(macOsDir, 'CustomAG');
+    fs.writeFileSync(customExe, 'bin');
+
+    const targetFromPlist = resolveAntigravityHostTarget(mockAsar, { _platform: 'darwin' });
+    assert.equal(targetFromPlist.execPath, customExe);
+    assert.equal(targetFromPlist.bundlePath, bundleRoot);
+    assert.equal(targetFromPlist.asarPath, mockAsar);
+
+    // Without Info.plist, falls back to Antigravity binary in Contents/MacOS
+    fs.unlinkSync(plistPath);
+    fs.unlinkSync(customExe);
+    const agExe = path.join(macOsDir, 'Antigravity');
+    fs.writeFileSync(agExe, 'bin');
+    const targetFallback = resolveAntigravityHostTarget(mockAsar, { _platform: 'darwin' });
+    assert.equal(targetFallback.execPath, agExe);
+
+    // When execPath is unavailable on macOS, launchHostWithCdp falls back to `open -a <bundlePath>`
+    const spawned = [];
+    await launchHostWithCdp({ execPath: null, bundlePath: bundleRoot, asarPath: mockAsar }, 58321, {
+      _platform: 'darwin',
+      _spawn: (cmd, args, opts) => {
+        spawned.push({ cmd, args, opts });
+        return { unref() {} };
+      }
+    });
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].cmd, 'open');
+    assert.deepEqual(spawned[0].args, ['-a', bundleRoot, '--args', '--remote-debugging-port=58321']);
   });
 });

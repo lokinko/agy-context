@@ -597,9 +597,12 @@
     positionPanel();
     syncTabView();
 
+    const isCanceled = Boolean(latest && (latest.status === 'canceled' || latest.errorClassification?.kind === 'canceled'));
+    const hasBlockingLatestError = Boolean(latest?.error && !isCanceled);
+
     const dot = el('status-dot');
     if (dot) {
-      dot.className = 'dot' + (state.error || latest?.error ? ' err' : (isRunning ? ' run' : (latest ? ' ok' : '')));
+      dot.className = 'dot' + (state.error || hasBlockingLatestError ? ' err' : (isRunning ? ' run' : (latest ? ' ok' : '')));
     }
     el('model-name').textContent = latest?.model || (state.route ? '等待模型响应' : '当前无活跃对话');
     el('conn-meta').textContent = `${state.transport || '—'} · v${METER_DISPLAY_VERSION}`;
@@ -619,10 +622,31 @@
         notice.textContent = state.error;
         notice.className = 'notice err';
         notice.hidden = false;
+      } else if (isCanceled) {
+        if (isRunning) {
+          notice.hidden = true;
+        } else {
+          notice.textContent = used !== null
+            ? '上次生成已由用户取消，当前沿用最近一次有效上下文数据'
+            : '上次生成已由用户取消';
+          notice.className = 'notice';
+          notice.hidden = false;
+        }
       } else if (latest?.error) {
-        notice.textContent = latest.exceeded
-          ? `上下文已超限${latest.serviceLimit ? `（服务端上限 ${core.formatTokens(latest.serviceLimit)}）` : ''}：${latest.error}`
-          : latest.error;
+        const errKind = latest.errorClassification?.kind || 'failed';
+        if (latest.exceeded) {
+          notice.textContent = `上下文已超限${latest.serviceLimit ? `（服务端上限 ${core.formatTokens(latest.serviceLimit)}）` : ''}：${latest.error}`;
+        } else if (errKind === 'network_error') {
+          notice.textContent = `模型请求网络异常：${latest.error}`;
+        } else if (errKind === 'quota_exhausted') {
+          notice.textContent = `模型配额已用尽：${latest.error}`;
+        } else if (errKind === 'rate_limited') {
+          notice.textContent = `模型请求触发限流：${latest.error}`;
+        } else if (errKind === 'auth_error') {
+          notice.textContent = `模型请求鉴权异常：${latest.error}`;
+        } else {
+          notice.textContent = `上次模型请求失败：${latest.error}`;
+        }
         notice.className = 'notice err';
         notice.hidden = false;
       } else if (latest?.compacted) {
@@ -643,6 +667,12 @@
       estimated: '客户端估算',
       compacted: '压缩后估算',
       exceeded: '上下文超限',
+      canceled: used !== null ? '已取消（沿用上次）' : '已取消',
+      network: '网络异常',
+      quota_exhausted: '配额不足',
+      rate_limited: '请求限流',
+      auth_error: '鉴权异常',
+      failed: '请求失败',
       pending: '等待中'
     };
     el('ctx-status').textContent = statusLabelMap[latest?.status] || (state.loading ? '采集中…' : '未采集');

@@ -249,6 +249,8 @@ function request(origin, method, body, token, signal = null, options = {}) {
 }
 
 async function resolveCollectCsrfToken(origin, signal = null, options = {}, isSuperseded = null) {
+  const explicitToken = typeof options?.csrfToken === 'string' ? options.csrfToken.trim() : '';
+  if (explicitToken) return explicitToken;
   const isRemote = options?.isRemote === true;
   const readRendererToken = typeof options?.resolveRendererCsrfToken === 'function' ? options.resolveRendererCsrfToken : null;
 
@@ -323,27 +325,44 @@ async function resolveCollectCsrfToken(origin, signal = null, options = {}, isSu
 }
 
 function createOriginCaller(origin, signal = null, options = {}, isSuperseded = null) {
-  const scopeKey = getOriginScopeKey(origin, options);
+  let currentOrigin = origin;
+  let currentScopeKey = getOriginScopeKey(currentOrigin, options);
   const isRemote = options?.isRemote === true;
+  let currentExplicitToken = typeof options?.csrfToken === 'string' ? options.csrfToken.trim() : '';
   return async (method, body) => {
-    let token = csrfTokenByOrigin.get(scopeKey) || null;
+    let token = currentExplicitToken || csrfTokenByOrigin.get(currentScopeKey) || null;
     if (!token) {
-      token = await resolveCollectCsrfToken(origin, signal, options, isSuperseded);
+      token = await resolveCollectCsrfToken(currentOrigin, signal, options, isSuperseded);
       if (typeof isSuperseded === 'function' && isSuperseded()) return null;
-      csrfTokenByOrigin.set(scopeKey, token);
+      csrfTokenByOrigin.set(currentScopeKey, token);
     }
     try {
-      return await request(origin, method, body, token, signal, options);
+      return await request(currentOrigin, method, body, token, signal, options);
     } catch (err) {
       if (err && /HTTP 40[13]/.test(String(err.message || '')) && !signal?.aborted) {
-        csrfTokenByOrigin.delete(scopeKey);
-        token = await resolveCollectCsrfToken(origin, signal, options, isSuperseded);
+        csrfTokenByOrigin.delete(currentScopeKey);
+        if (typeof options?.refreshAuth === 'function') {
+          const refreshed = await options.refreshAuth();
+          if (typeof isSuperseded === 'function' && isSuperseded()) return null;
+          const nextToken = typeof refreshed === 'string'
+            ? refreshed.trim()
+            : (typeof refreshed?.csrfToken === 'string' ? refreshed.csrfToken.trim() : '');
+          const nextOrigin = (typeof refreshed === 'object' && refreshed?.origin) ? refreshed.origin : currentOrigin;
+          if (nextToken) {
+            currentOrigin = nextOrigin;
+            currentScopeKey = getOriginScopeKey(currentOrigin, options);
+            currentExplicitToken = nextToken;
+            csrfTokenByOrigin.set(currentScopeKey, nextToken);
+            return await request(currentOrigin, method, body, nextToken, signal, options);
+          }
+        }
+        token = await resolveCollectCsrfToken(currentOrigin, signal, options, isSuperseded);
         if (typeof isSuperseded === 'function' && isSuperseded()) return null;
-        csrfTokenByOrigin.set(scopeKey, token);
-        return await request(origin, method, body, token, signal, options);
+        csrfTokenByOrigin.set(currentScopeKey, token);
+        return await request(currentOrigin, method, body, token, signal, options);
       }
       if (isRemote && err?.name !== 'AbortError' && !signal?.aborted) {
-        csrfTokenByOrigin.delete(scopeKey);
+        csrfTokenByOrigin.delete(currentScopeKey);
       }
       throw err;
     }
@@ -521,17 +540,40 @@ function resolveLatestAndCalls(gmRows, id, session, options = {}) {
     if (c) calls.push(c);
   }
 
+  let latestIdx = -1;
   let latest = null;
   let latestModel = null;
   let latestGeneratorMeta = null;
   const reversed = gmRows.slice().reverse();
-  for (const m of reversed) {
-    latest = summarize(m);
-    if (latest) {
+  for (let i = 0; i < reversed.length; i++) {
+    const m = reversed[i];
+    if (m?.chatModel) {
+      latestIdx = i;
       latestGeneratorMeta = m;
       latestModel = m.chatModel;
       break;
     }
+  }
+
+  let previousValidContext = null;
+  let fallbackBudgetContext = null;
+  if (latestIdx >= 0) {
+    for (let i = latestIdx + 1; i < reversed.length; i++) {
+      const cand = summarize(reversed[i]);
+      if (!cand) continue;
+      if (!previousValidContext && (cand.actual !== null || cand.estimate > 0)) {
+        previousValidContext = { ...cand };
+      } else if (previousValidContext && !previousValidContext.budget && cand.budget > 0) {
+        previousValidContext.budget = cand.budget;
+      }
+      if (!fallbackBudgetContext && cand.budget > 0) {
+        fallbackBudgetContext = { ...cand };
+      }
+      if (previousValidContext && previousValidContext.budget > 0) break;
+    }
+    latest = summarize(reversed[latestIdx], {
+      previousValidContext: previousValidContext || fallbackBudgetContext
+    });
   }
 
   let referenceLatest = latest ? { ...latest } : null;
@@ -990,6 +1032,8 @@ async function collect(origin, id, options = {}) {
         if (fromStep?.error) {
           latest = {
             ...(latest || {}),
+            model: latest?.model || fromStep.model || '',
+            modelRaw: latest?.modelRaw || fromStep.modelRaw || '',
             error: fromStep.error,
             errorClassification: fromStep.errorClassification,
             exceeded: fromStep.exceeded,
@@ -1308,6 +1352,7 @@ module.exports = {
   collectTurnState,
   collectDailyUsage,
   collectQuotaSummary,
+  resolveLatestAndCalls,
   recordCallsToLedger,
   getExternalUsageLogPath,
   readExternalUsageLog,

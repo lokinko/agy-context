@@ -772,4 +772,151 @@ describe('renderer build & smoke test', () => {
 
     sandbox.__AGContextMeter.dispose();
   });
+
+  it('renders user-canceled request with friendly notice and non-error status dot', async () => {
+    const coreCode = fs.readFileSync(path.join(__dirname, '..', 'meter-core.js'), 'utf8');
+    const rendererCode = fs.readFileSync(path.join(__dirname, '..', 'meter-renderer.js'), 'utf8');
+
+    const listeners = new Map();
+    function makeEl(tag) {
+      const attrs = new Map();
+      const children = [];
+      const classSet = new Set();
+      const el = {
+        tagName: String(tag || 'DIV').toUpperCase(),
+        id: '',
+        hidden: false,
+        checked: true,
+        style: {},
+        children,
+        parentElement: null,
+        _textContent: '',
+        _className: '',
+        classList: {
+          add: (...c) => c.forEach(x => classSet.add(x)),
+          remove: (...c) => c.forEach(x => classSet.delete(x)),
+          toggle: (c, force) => { if (force === undefined ? !classSet.has(c) : force) classSet.add(c); else classSet.delete(c); },
+          contains: (c) => classSet.has(c)
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        appendChild: (ch) => { ch.parentElement = el; children.push(ch); return ch; },
+        insertBefore: (ch, ref) => { ch.parentElement = el; children.push(ch); return ch; },
+        remove: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getBoundingClientRect: () => ({ top: 0, left: 0, right: 800, bottom: 32, width: 800, height: 32 }),
+        addEventListener: (ev, fn) => {
+          if (!listeners.has(el)) listeners.set(el, new Map());
+          listeners.get(el).set(ev, fn);
+        },
+        attachShadow: () => {
+          const idMap = new Map();
+          const root = {
+            _innerHTML: '',
+            get innerHTML() { return this._innerHTML; },
+            set innerHTML(html) {
+              this._innerHTML = String(html);
+              const re = /\bid="([^"]+)"/g;
+              let m;
+              while ((m = re.exec(this._innerHTML)) !== null) {
+                if (!idMap.has(m[1])) {
+                  const node = makeEl('div');
+                  node.id = m[1];
+                  if (m[1] === 'panel') node.hidden = true;
+                  idMap.set(m[1], node);
+                }
+              }
+            },
+            getElementById: (id) => idMap.get(id) || null
+          };
+          el.shadowRoot = root;
+          return root;
+        },
+        get className() { return this._className; },
+        set className(v) {
+          this._className = String(v);
+          classSet.clear();
+          this._className.split(/\s+/).filter(Boolean).forEach(x => classSet.add(x));
+        },
+        get textContent() { return this._textContent; },
+        set textContent(v) { this._textContent = String(v); },
+        get innerHTML() { return ''; },
+        set innerHTML(v) { children.length = 0; },
+        get isConnected() { return Boolean(el.parentElement); }
+      };
+      return el;
+    }
+
+    const body = makeEl('body');
+    const sandbox = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      location: { origin: 'http://127.0.0.1:41000', pathname: '/chat/11111111-2222-3333-4444-555555555555', hash: '', search: '' },
+      MutationObserver: class { observe() {} disconnect() {} },
+      document: {
+        hidden: false,
+        body,
+        documentElement: body,
+        createElement: makeEl,
+        getElementById: (id) => body.children.find(c => c.id === id) || null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        removeEventListener: () => {}
+      },
+      window: null,
+      globalThis: null,
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    sandbox.getComputedStyle = () => ({ backgroundColor: 'rgb(24, 24, 27)' });
+    sandbox.contextMeterAPI = {
+      getSettings: async () => ({ ok: true, settings: { showSpeedInPill: true, showCacheInPill: true } }),
+      saveSettings: async (p) => ({ ok: true, settings: p }),
+      getTurnState: async () => ({ ok: true }),
+      getDailyUsage: async () => ({ ok: true }),
+      scan: async () => ({
+        conversation: '11111111-2222-3333-4444-555555555555',
+        cascadeStatus: 'CASCADE_RUN_STATUS_IDLE',
+        latest: {
+          model: 'Gemini 4 Hydrogen (High)',
+          used: 25000,
+          actual: 25000,
+          budget: 100000,
+          remaining: 75000,
+          percent: 25,
+          cached: 18000,
+          uncachedInput: 6000,
+          rawInput: 6000,
+          cacheWrite: 0,
+          output: 1000,
+          cacheHitRate: 75,
+          status: 'canceled',
+          error: 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": context canceled by user',
+          errorClassification: { kind: 'canceled', serviceLimit: null }
+        },
+        session: { steps: 4, groups: {} }
+      })
+    };
+
+    vm.runInNewContext(coreCode + '\n' + rendererCode, sandbox);
+    await new Promise(r => setTimeout(r, 30));
+
+    const sr = sandbox.document.getElementById('ag-context-meter').shadowRoot;
+    listeners.get(sr.getElementById('pill')).get('click')({ stopPropagation: () => {} });
+
+    assert.equal(sr.getElementById('status-dot').className, 'dot ok');
+    assert.equal(sr.getElementById('notice').hidden, false);
+    assert.equal(sr.getElementById('notice').className, 'notice');
+    assert.equal(sr.getElementById('notice').textContent, '上次生成已由用户取消，当前沿用最近一次有效上下文数据');
+    assert.equal(sr.getElementById('notice').textContent.includes('daily-cloudcode-pa.googleapis.com'), false);
+    assert.equal(sr.getElementById('ctx-status').textContent, '已取消（沿用上次）');
+    sandbox.__AGContextMeter.dispose();
+  });
 });

@@ -80,24 +80,79 @@ async function stopLiveBridge(options = {}) {
   return { stopped, pid };
 }
 
-function resolveAntigravityHostTarget(customPath = null) {
+function resolveMacBundleExecutable(bundleRoot, options = {}) {
+  const existsFn = typeof options._existsSync === 'function' ? options._existsSync : fs.existsSync;
+  const readFn = typeof options._readFileSync === 'function' ? options._readFileSync : ((p, enc) => fs.readFileSync(p, enc));
+  const readdirFn = typeof options._readdirSync === 'function' ? options._readdirSync : fs.readdirSync;
+  const statFn = typeof options._statSync === 'function' ? options._statSync : fs.statSync;
+  const macOsDir = path.join(bundleRoot, 'Contents', 'MacOS');
+  const plistPath = path.join(bundleRoot, 'Contents', 'Info.plist');
+
+  let plistExec = null;
+  try {
+    if (existsFn(plistPath)) {
+      const plistRaw = String(readFn(plistPath, 'utf8') || '');
+      const m = plistRaw.match(/<key>\s*CFBundleExecutable\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i);
+      const val = m ? m[1].trim() : '';
+      if (val && !val.includes('/') && !val.includes('\\') && !val.includes('..')) {
+        plistExec = val;
+      }
+    }
+  } catch {}
+
+  const candidates = [];
+  for (const name of [plistExec, 'Antigravity', 'Antigravity IDE', 'Google Antigravity', 'Electron']) {
+    if (name && !candidates.includes(name)) candidates.push(name);
+  }
+
+  const isRegularFile = (p) => {
+    try {
+      return existsFn(p) && statFn(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  for (const name of candidates) {
+    const full = path.join(macOsDir, name);
+    if (isRegularFile(full)) return full;
+  }
+
+  try {
+    if (existsFn(macOsDir)) {
+      const entries = readdirFn(macOsDir);
+      for (const name of entries) {
+        if (!name || name.startsWith('.') || name === '.DS_Store') continue;
+        if (/(?:Helper|crashpad)$/i.test(name)) continue;
+        const full = path.join(macOsDir, name);
+        if (isRegularFile(full)) return full;
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
+function resolveAntigravityHostTarget(customPath = null, options = {}) {
+  const platform = options._platform || process.platform;
+  const existsFn = typeof options._existsSync === 'function' ? options._existsSync : fs.existsSync;
   let asarPath = null;
   try { asarPath = findAsarPath(customPath); } catch {}
   if (!asarPath) return null;
   const resDir = path.dirname(asarPath);
   const appRoot = path.dirname(resDir);
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     for (const exe of ['Antigravity.exe', 'Antigravity IDE.exe']) {
       const cand = path.join(appRoot, exe);
-      if (fs.existsSync(cand)) return { execPath: cand, asarPath };
+      if (existsFn(cand)) return { execPath: cand, asarPath };
     }
-  } else if (process.platform === 'darwin') {
+  } else if (platform === 'darwin') {
     const bundleRoot = path.dirname(path.dirname(resDir));
-    const macExe = path.join(bundleRoot, 'Contents', 'MacOS', 'Electron');
-    if (fs.existsSync(macExe)) return { execPath: macExe, bundlePath: bundleRoot, asarPath };
+    const macExe = resolveMacBundleExecutable(bundleRoot, options);
+    return { execPath: macExe, bundlePath: bundleRoot, asarPath };
   } else {
     const linuxExe = path.join(appRoot, 'antigravity');
-    if (fs.existsSync(linuxExe)) return { execPath: linuxExe, asarPath };
+    if (existsFn(linuxExe)) return { execPath: linuxExe, asarPath };
   }
   return { execPath: null, asarPath };
 }
@@ -279,13 +334,32 @@ async function ensureLiveBridgeIfNeeded(liveSnapshot = null, options = {}) {
   };
 }
 
-async function launchHostWithCdp(target, port) {
-  if (!target?.execPath) throw new Error('未能定位 Antigravity 可执行文件，请手动携带 --remote-debugging-port=' + port + ' 启动客户端。');
-  const args = [`--remote-debugging-port=${port}`];
+async function launchHostWithCdp(target, port, options = {}) {
+  const platform = options._platform || process.platform;
+  const spawnFn = typeof options._spawn === 'function' ? options._spawn : spawn;
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  const child = spawn(target.execPath, args, { detached: true, stdio: 'ignore', windowsHide: false, env });
-  child.unref();
+
+  if (target?.execPath) {
+    const args = [`--remote-debugging-port=${port}`];
+    const child = spawnFn(target.execPath, args, { detached: true, stdio: 'ignore', windowsHide: false, env });
+    child.unref();
+    return;
+  }
+
+  if (platform === 'darwin' && target?.bundlePath) {
+    const args = ['-a', target.bundlePath, '--args', `--remote-debugging-port=${port}`];
+    const child = spawnFn('open', args, { detached: true, stdio: 'ignore', env });
+    child.unref();
+    return;
+  }
+
+  if (platform === 'darwin') {
+    throw new Error(
+      `未能定位 Antigravity 可执行文件，请手动携带 --remote-debugging-port=${port} 启动客户端（例如：open -a "Antigravity" --args --remote-debugging-port=${port}）。`
+    );
+  }
+  throw new Error('未能定位 Antigravity 可执行文件，请手动携带 --remote-debugging-port=' + port + ' 启动客户端。');
 }
 
 async function cmdCheck(customPath, cdpOptions = {}) {
@@ -595,6 +669,8 @@ if (require.main === module) {
 module.exports = {
   parseCliArgs,
   assertRuntimeNodeVersion,
+  resolveAntigravityHostTarget,
+  launchHostWithCdp,
   cmdCheck,
   cmdStatus,
   queryLiveWindow,

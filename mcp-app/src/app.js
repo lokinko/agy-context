@@ -1,0 +1,929 @@
+import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
+const core = require('../../meter-core.js');
+const { formatCurrency } = require('./pricing.js');
+
+const RANK_COLORS = ['#ec4899', '#f59e0b', '#10b981', '#3b82f6', '#a855f7', '#06b6d4', '#22c55e', '#f43f5e'];
+const MODEL_COLORS = ['#10b981', '#3b82f6', '#a855f7', '#f59e0b', '#06b6d4', '#ec4899'];
+
+const state = {
+  payload: null,
+  range: '30d',
+  dateFilter: null,
+  heatmapMode: 'tokens',
+  searchQuery: '',
+  archiveFilter: 'all',
+  sortBy: 'recent',
+  projectFilter: 'all',
+  showSettings: false,
+  loading: false,
+  inFlight: false,
+  clientError: null
+};
+
+const app = new App({ name: 'Context Viewer', version: '1.0.0' }, {});
+
+function el(id) {
+  return document.getElementById(id);
+}
+
+function applyThemeContext(ctx) {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.dataset.theme = ctx.theme;
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+function formatDurationHuman(sec) {
+  const s = Number(sec || 0);
+  if (!Number.isFinite(s) || s <= 0) return '0s';
+  if (s < 60) return `${Math.round(s)}s`;
+  const m = Math.floor(s / 60);
+  const remS = Math.round(s % 60);
+  if (m < 60) return remS > 0 ? `${m}m${remS}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `${h}h${remM}m` : `${h}h`;
+}
+
+function formatRelativeTime(iso) {
+  const ms = Date.parse(iso || '');
+  if (!Number.isFinite(ms)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
+}
+
+function buildDonutSvg(items, valueKey, centerValText, centerSubText) {
+  const r = 40;
+  const c = 2 * Math.PI * r;
+  const total = items.reduce((s, it) => s + Math.max(0, Number(it[valueKey] || 0)), 0);
+
+  let offset = 0;
+  const arcs = [];
+  if (total > 0) {
+    for (const it of items) {
+      const val = Math.max(0, Number(it[valueKey] || 0));
+      if (val <= 0) continue;
+      const segLen = (val / total) * c;
+      arcs.push(
+        `<circle cx="54" cy="54" r="${r}" fill="none" stroke="${it.color}" stroke-width="11" ` +
+        `stroke-dasharray="${segLen.toFixed(2)} ${(c - segLen).toFixed(2)}" ` +
+        `stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 54 54)" />`
+      );
+      offset += segLen;
+    }
+  } else {
+    arcs.push(`<circle cx="54" cy="54" r="${r}" fill="none" stroke="var(--track)" stroke-width="11" />`);
+  }
+
+  return `
+    <svg viewBox="0 0 108 108" width="108" height="108">
+      <circle cx="54" cy="54" r="${r}" fill="none" stroke="var(--track)" stroke-width="11" />
+      ${arcs.join('')}
+      <text x="54" y="51" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="700">${escapeHtml(centerValText)}</text>
+      <text x="54" y="66" text-anchor="middle" fill="var(--muted)" font-size="9.5">${escapeHtml(centerSubText)}</text>
+    </svg>
+  `;
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderDailyDualChart(series, settings) {
+  const wrap = el('daily-chart-wrap');
+  const titleEl = el('daily-chart-title');
+  const metaEl = el('daily-chart-meta');
+  if (!wrap) return;
+
+  const rows = Array.isArray(series) ? series : [];
+  if (titleEl) {
+    titleEl.textContent = rows.length <= 1 ? '📊 今日用量' : `📊 近 ${rows.length} 天用量`;
+  }
+  const totalTok = rows.reduce((s, r) => s + Number(r.totalTokens || 0), 0);
+  if (metaEl) {
+    metaEl.textContent = totalTok > 0 ? `合计 ${core.formatTokens(totalTok)}` : '';
+  }
+
+  if (!rows.length) {
+    wrap.innerHTML = '<div class="empty-state">暂无数据</div>';
+    return;
+  }
+
+  const rate = settings?.currency === 'USD' ? 1 : (Number(settings?.usdToCny) || 7.25);
+  const sym = settings?.currency === 'USD' ? '$' : '¥';
+  const maxTok = Math.max(1, ...rows.map(r => Number(r.totalTokens || 0)));
+  const maxCostDisp = Math.max(0.01, ...rows.map(r => Number(r.costUsd || 0) * rate));
+
+  const W = 540;
+  const H = 140;
+  const padL = 44;
+  const padR = 48;
+  const padT = 18;
+  const padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const gridLines = [];
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (plotH * i) / 4;
+    const tokTick = (maxTok * (4 - i)) / 4;
+    const costTick = (maxCostDisp * (4 - i)) / 4;
+    gridLines.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="1" />`);
+    gridLines.push(`<text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="9">${i === 4 ? '0' : escapeHtml(core.formatTokens(Math.round(tokTick)))}</text>`);
+    if (i < 4) {
+      gridLines.push(`<text x="${W - padR + 5}" y="${(y + 3).toFixed(1)}" text-anchor="start" fill="var(--muted)" font-size="9">${sym}${costTick.toFixed(2)}</text>`);
+    }
+  }
+
+  const step = plotW / rows.length;
+  const barW = Math.min(18, Math.max(6, step * 0.24));
+  const bars = [];
+
+  rows.forEach((r, idx) => {
+    const cx = padL + step * idx + step / 2;
+    const tokH = r.totalTokens > 0 ? Math.max(3, (r.totalTokens / maxTok) * plotH) : 0;
+    const costDisp = Number(r.costUsd || 0) * rate;
+    const costH = costDisp > 0 ? Math.max(3, (costDisp / maxCostDisp) * plotH) : 0;
+
+    if (tokH > 0) {
+      const x1 = cx - barW - 1;
+      const y1 = padT + plotH - tokH;
+      bars.push(`<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${barW.toFixed(1)}" height="${tokH.toFixed(1)}" rx="2" fill="#3b82f6"><title>${r.date}: ${core.formatTokens(r.totalTokens)} (${r.callCount || 0}次)</title></rect>`);
+      bars.push(`<text x="${(x1 + barW / 2).toFixed(1)}" y="${(y1 - 3).toFixed(1)}" text-anchor="middle" fill="var(--fg)" font-size="8.5">${escapeHtml(core.formatTokens(r.totalTokens))}</text>`);
+    }
+    if (costH > 0) {
+      const x2 = cx + 1;
+      const y2 = padT + plotH - costH;
+      bars.push(`<rect x="${x2.toFixed(1)}" y="${y2.toFixed(1)}" width="${barW.toFixed(1)}" height="${costH.toFixed(1)}" rx="2" fill="#10b981"><title>${r.date}: ${formatCurrency(r.costUsd, settings)}</title></rect>`);
+    }
+
+    bars.push(`<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="9">${escapeHtml(String(r.date || '').slice(5))}</text>`);
+  });
+
+  wrap.innerHTML = `<svg class="dual-chart-svg" viewBox="0 0 ${W} ${H}">${gridLines.join('')}${bars.join('')}</svg>`;
+}
+
+function renderDonuts(ov, settings) {
+  const tb = ov?.tokenBreakdown || { totalTokens: 0, items: [] };
+  const tm = ov?.timingBreakdown || { totalSec: 0, avgOutputTps: null, items: [] };
+
+  const tokenDonut = el('token-donut');
+  const tokenLegend = el('token-legend');
+  if (tokenDonut) {
+    tokenDonut.innerHTML = buildDonutSvg(tb.items || [], 'tokens', core.formatTokens(tb.totalTokens || 0), '总用量');
+  }
+  if (tokenLegend) {
+    tokenLegend.innerHTML = (tb.items || []).map(it => {
+      const pctStr = it.tokens > 0 && it.pct < 0.1 ? '&lt;0.1%' : `${it.pct}%`;
+      return `
+        <div class="bd-item">
+          <div class="bd-left">
+            <span class="bd-swatch" style="background:${it.color}"></span>
+            <div>
+              <div class="bd-name">${escapeHtml(it.label)}</div>
+              <div class="bd-sub">≈${escapeHtml(core.formatTokens(it.tokens || 0))}</div>
+            </div>
+          </div>
+          <span class="bd-pct">${pctStr}</span>
+        </div>
+      `;
+    }).join('');
+  }
+
+  const timingDonut = el('timing-donut');
+  const timingLegend = el('timing-legend');
+  const speedBadge = el('timing-speed-badge');
+  if (speedBadge) {
+    speedBadge.textContent = tm.avgOutputTps != null ? `输出速度 ${tm.avgOutputTps} tok/s` : '输出速度 —';
+  }
+  if (timingDonut) {
+    timingDonut.innerHTML = buildDonutSvg(tm.items || [], 'sec', formatDurationHuman(tm.totalSec || 0), '活跃时长');
+  }
+  if (timingLegend) {
+    timingLegend.innerHTML = (tm.items || []).map(it => {
+      const pctStr = it.sec > 0 && it.pct < 0.1 ? '&lt;0.1%' : `${it.pct}%`;
+      const subParts = [formatDurationHuman(it.sec || 0), it.countText].filter(Boolean).join(' · ');
+      return `
+        <div class="bd-item">
+          <div class="bd-left">
+            <span class="bd-swatch" style="background:${it.color}"></span>
+            <div>
+              <div class="bd-name">${escapeHtml(it.label)}</div>
+              <div class="bd-sub">${escapeHtml(subParts || '0s')}</div>
+            </div>
+          </div>
+          <span class="bd-pct">${pctStr}</span>
+        </div>
+      `;
+    }).join('');
+  }
+}
+
+function renderModelUsage(models, settings) {
+  const barEl = el('model-usage-bar');
+  const listEl = el('model-usage-list');
+  const summaryEl = el('model-usage-summary');
+  const list = Array.isArray(models) ? models : [];
+  if (summaryEl) summaryEl.textContent = `${list.length} 个模型`;
+
+  if (barEl) {
+    barEl.innerHTML = '';
+    list.forEach((m, idx) => {
+      const seg = document.createElement('div');
+      seg.className = 'seg';
+      seg.style.width = `${m.sharePct || 0}%`;
+      seg.style.background = MODEL_COLORS[idx % MODEL_COLORS.length];
+      seg.title = `${m.model}: ${core.formatTokens(m.totalTokens)} (${m.sharePct}%)`;
+      barEl.appendChild(seg);
+    });
+  }
+
+  if (!listEl) return;
+  if (!list.length) {
+    listEl.innerHTML = '<div class="empty-state">该时段暂无模型调用记录</div>';
+    return;
+  }
+
+  listEl.innerHTML = '';
+  list.forEach((m, idx) => {
+    const color = MODEL_COLORS[idx % MODEL_COLORS.length];
+    const row = document.createElement('div');
+    row.className = 'model-row';
+
+    const top = document.createElement('div');
+    top.className = 'model-row-top';
+
+    const nameWrap = document.createElement('span');
+    nameWrap.className = 'model-name-lbl';
+    const dot = document.createElement('i');
+    dot.className = 'model-dot';
+    dot.style.background = color;
+    const nameTxt = document.createElement('span');
+    nameTxt.textContent = m.model;
+    nameWrap.appendChild(dot);
+    nameWrap.appendChild(nameTxt);
+    if (m.isExternal) {
+      const badge = document.createElement('span');
+      badge.className = 'model-ext-badge';
+      badge.textContent = 'API';
+      nameWrap.appendChild(badge);
+    }
+
+    const val = document.createElement('span');
+    val.className = 'model-val';
+    const costPart = m.priced ? ` · ${formatCurrency(m.costUsd, settings)}` : '';
+    val.textContent = `${core.formatTokens(m.totalTokens)} (${m.sharePct}%)${costPart}`;
+
+    top.appendChild(nameWrap);
+    top.appendChild(val);
+    row.appendChild(top);
+
+    const sub = document.createElement('div');
+    sub.className = 'model-row-sub';
+    const hitStr = m.cacheReadPct != null ? `${m.cacheReadPct.toFixed(0)}%` : '—';
+    sub.textContent = `${m.callCount} 次 · 输入 ${core.formatTokens(m.totalInput)} / 缓存 ${core.formatTokens(m.cacheRead || 0)} / 输出 ${core.formatTokens(m.totalOutput)} · 命中 ${hitStr}`;
+    row.appendChild(sub);
+
+    listEl.appendChild(row);
+  });
+}
+
+function quotaToneClass(pct) {
+  if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) return '';
+  const v = Number(pct);
+  if (v < 10) return 'crit';
+  if (v < 25) return 'warn';
+  return '';
+}
+
+function renderQuotaCard(quota, modelHint) {
+  const listEl = el('quota-list');
+  const activeGrpEl = el('quota-active-grp');
+  if (!listEl) return;
+
+  const groups = Array.isArray(quota?.groups) ? quota.groups : [];
+  if (!groups.length) {
+    listEl.innerHTML = '<div class="empty-state">暂未获取到账号额度信息</div>';
+    if (activeGrpEl) activeGrpEl.textContent = '';
+    return;
+  }
+
+  const activeGrp = core.pickQuotaGroupForModel(quota, modelHint || '');
+  if (activeGrpEl) {
+    activeGrpEl.textContent = activeGrp ? `主力: ${activeGrp.shortName || activeGrp.displayName}` : '';
+  }
+
+  listEl.innerHTML = '';
+  for (const grp of groups) {
+    const wrap = document.createElement('div');
+    wrap.className = 'quota-grp';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'quota-grp-hdr';
+    const title = document.createElement('span');
+    title.textContent = grp.shortName || grp.displayName || 'Quota';
+    const badge = document.createElement('span');
+    badge.className = 'muted-note';
+    badge.textContent = activeGrp && grp.key === activeGrp.key ? '当前使用' : '';
+    hdr.appendChild(title);
+    hdr.appendChild(badge);
+    wrap.appendChild(hdr);
+
+    const bars = document.createElement('div');
+    bars.className = 'quota-bars';
+
+    for (const slot of [
+      { label: '5 小时额度', data: grp.fiveHour },
+      { label: '每周额度', data: grp.weekly }
+    ]) {
+      const item = document.createElement('div');
+      item.className = 'quota-item';
+      const pct = slot.data?.remainingPct;
+      const pctClamped = pct != null && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+      const tone = quotaToneClass(pct);
+
+      const top = document.createElement('div');
+      top.className = 'quota-item-top';
+      const k = document.createElement('span');
+      k.className = 'k';
+      k.textContent = slot.label;
+      const v = document.createElement('span');
+      v.className = `v ${tone ? 'q-' + tone : ''}`;
+      v.textContent = pct != null ? `${Math.round(pct)}%` : '—';
+      top.appendChild(k);
+      top.appendChild(v);
+
+      const bar = document.createElement('div');
+      bar.className = 'quota-bar';
+      const fill = document.createElement('div');
+      fill.className = `quota-fill ${tone}`;
+      fill.style.width = `${pctClamped}%`;
+      bar.appendChild(fill);
+
+      const rst = document.createElement('div');
+      rst.className = 'quota-reset';
+      rst.textContent = slot.data?.resetInSec != null ? `${core.formatCountdownSec(slot.data.resetInSec)} 后重置` : '—';
+
+      item.appendChild(top);
+      item.appendChild(bar);
+      item.appendChild(rst);
+      bars.appendChild(item);
+    }
+
+    wrap.appendChild(bars);
+    listEl.appendChild(wrap);
+  }
+}
+
+function renderHeatmap(cells) {
+  const wrap = el('heatmap-wrap');
+  const btnSess = el('hm-mode-sessions');
+  const btnTok = el('hm-mode-tokens');
+  if (btnSess) btnSess.classList.toggle('active', state.heatmapMode === 'sessions');
+  if (btnTok) btnTok.classList.toggle('active', state.heatmapMode === 'tokens');
+  if (!wrap) return;
+
+  const list = Array.isArray(cells) ? cells : [];
+  if (!list.length) {
+    wrap.innerHTML = '<div class="empty-state">暂无活跃度记录</div>';
+    return;
+  }
+
+  // Group into 12 columns (each 7 days; align to Sunday-Saturday or rolling 7-day columns)
+  const weeks = [];
+  for (let i = 0; i < list.length; i += 7) {
+    weeks.push(list.slice(i, i + 7));
+  }
+
+  const monthLabels = ['<span></span>'];
+  let prevMonth = '';
+  for (const w of weeks) {
+    const first = w[0];
+    const m = first ? `${Number(first.date.slice(5, 7))}月` : '';
+    monthLabels.push(`<span>${m !== prevMonth ? m : ''}</span>`);
+    if (m) prevMonth = m;
+  }
+
+  const weekdayLabels = ['', '星期一', '', '星期三', '', '星期五', ''];
+  const weekColsHtml = weeks.map(w => {
+    const cellsHtml = w.map(c => {
+      const lv = state.heatmapMode === 'sessions' ? c.levelSessions : c.levelTokens;
+      const isSelected = state.dateFilter === c.date ? ' selected' : '';
+      const tip = `${c.date}: ${c.sessions} 会话 · ${core.formatTokens(c.totalTokens || 0)}`;
+      return `<button type="button" class="hm-cell lv-${lv}${isSelected}" data-date="${c.date}" title="${escapeHtml(tip)}"></button>`;
+    }).join('');
+    return `<div class="hm-week-col">${cellsHtml}</div>`;
+  }).join('');
+
+  wrap.innerHTML = `
+    <div class="hm-months">${monthLabels.join('')}</div>
+    <div class="hm-body">
+      <div class="hm-weekdays">${weekdayLabels.map(l => `<span>${l}</span>`).join('')}</div>
+      ${weekColsHtml}
+    </div>
+  `;
+
+  wrap.querySelectorAll('.hm-cell[data-date]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const dk = btn.getAttribute('data-date');
+      state.dateFilter = state.dateFilter === dk ? null : dk;
+      refreshSnapshot(false);
+    });
+  });
+}
+
+function renderRankList(containerEl, metaEl, data, unitText, emptyText) {
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const total = data?.totalLoads ?? data?.totalCalls ?? data?.totalCommands ?? 0;
+  if (metaEl) {
+    metaEl.textContent = `${data?.uniqueCount || 0} 个 · ${core.formatTokens(total)} ${unitText}`;
+  }
+  if (!containerEl) return;
+  if (!items.length) {
+    containerEl.innerHTML = `<div class="empty-state">${escapeHtml(emptyText)}</div>`;
+    return;
+  }
+  const maxCount = Math.max(1, ...items.map(i => i.count));
+  containerEl.innerHTML = items.slice(0, 8).map((it, idx) => {
+    const color = RANK_COLORS[idx % RANK_COLORS.length];
+    const width = Math.max(4, Math.round((it.count / maxCount) * 100));
+    return `
+      <div class="rank-item">
+        <div class="rank-top">
+          <span class="rank-name"><i class="rank-dot" style="background:${color}"></i>${escapeHtml(it.name)}</span>
+          <span class="rank-count">×${escapeHtml(core.formatTokens(it.count))}</span>
+        </div>
+        <div class="rank-track"><div class="rank-fill" style="width:${width}%;background:${color}"></div></div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderSessionsBrowser(ov, settings) {
+  const allConvs = Array.isArray(ov?.conversations) ? ov.conversations : [];
+  const projects = Array.isArray(ov?.projects) ? ov.projects : [];
+  const projPillsEl = el('project-pills');
+  const gridEl = el('sessions-grid');
+  const countEl = el('sessions-count');
+
+  if (projPillsEl) {
+    const btns = [`<button type="button" class="proj-pill${state.projectFilter === 'all' ? ' active' : ''}" data-proj="all">全部 ${allConvs.length}</button>`];
+    for (const p of projects) {
+      const active = state.projectFilter === p.name ? ' active' : '';
+      btns.push(`<button type="button" class="proj-pill${active}" data-proj="${escapeHtml(p.name)}">${escapeHtml(p.name)} ${p.count}</button>`);
+    }
+    projPillsEl.innerHTML = btns.join('');
+    projPillsEl.querySelectorAll('.proj-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.projectFilter = btn.getAttribute('data-proj') || 'all';
+        renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+      });
+    });
+  }
+
+  const q = state.searchQuery.trim().toLowerCase();
+  let filtered = allConvs.filter(c => {
+    if (state.archiveFilter === 'active' && c.archived) return false;
+    if (state.archiveFilter === 'archived' && !c.archived) return false;
+    if (state.projectFilter !== 'all' && c.projectName !== state.projectFilter) return false;
+    if (q) {
+      const hay = `${c.title || ''} ${c.projectName || ''} ${c.lastMessage || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (state.sortBy === 'tokens') {
+    filtered.sort((a, b) => (b.totalTokens || 0) - (a.totalTokens || 0));
+  } else if (state.sortBy === 'context') {
+    filtered.sort((a, b) => (b.latestContext?.used || 0) - (a.latestContext?.used || 0));
+  } else {
+    filtered.sort((a, b) => (Date.parse(b.lastModifiedTime || '') || 0) - (Date.parse(a.lastModifiedTime || '') || 0));
+  }
+
+  if (countEl) countEl.textContent = String(filtered.length);
+  if (!gridEl) return;
+
+  if (!filtered.length) {
+    gridEl.innerHTML = '<div class="empty-state">暂无匹配的会话</div>';
+    return;
+  }
+
+  gridEl.innerHTML = '';
+  for (const c of filtered) {
+    const ctx = c.latestContext;
+    const budget = settings?.customBudget || ctx?.budget || null;
+    const used = ctx?.used ?? null;
+    const pct = (used !== null && budget > 0) ? Math.min(100, (used / budget) * 100) : (ctx?.percent ?? 0);
+    const ringColor = pct >= 85 ? 'var(--crit)' : (pct >= 65 ? 'var(--warn)' : '#10b981');
+    const r = 22;
+    const circ = 2 * Math.PI * r;
+    const dashOffset = circ * (1 - Math.max(0, Math.min(100, pct)) / 100);
+
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'session-card';
+    card.innerHTML = `
+      <div class="sc-top">
+        <span class="sc-title" title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</span>
+        <span class="sc-time">${escapeHtml(formatRelativeTime(c.lastModifiedTime))}<br/>${escapeHtml(c.dateKey || '')}</span>
+      </div>
+      <span class="sc-proj">${escapeHtml(c.projectName || '默认项目')}</span>
+      <div class="sc-mid">
+        <div class="sc-ring-wrap">
+          <svg viewBox="0 0 56 56" width="56" height="56">
+            <circle cx="28" cy="28" r="${r}" fill="none" stroke="var(--track)" stroke-width="5" />
+            <circle cx="28" cy="28" r="${r}" fill="none" stroke="${ringColor}" stroke-width="5"
+              stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}"
+              stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 28 28)" />
+            <text x="28" y="26" text-anchor="middle" fill="var(--fg)" font-size="9.5" font-weight="700">${escapeHtml(used != null ? core.formatTokens(used) : '—')}</text>
+            <text x="28" y="37" text-anchor="middle" fill="var(--muted)" font-size="8.5">${pct > 0 ? pct.toFixed(1) + '%' : '—'}</text>
+          </svg>
+        </div>
+        <div class="sc-stats">
+          <div class="sc-stat-row"><span class="k">轮次</span><span class="v">${c.turns || 0} 轮 ${c.steps || 0} 步</span></div>
+          <div class="sc-stat-row"><span class="k">Token 总用量</span><span class="v">${escapeHtml(core.formatTokens(c.totalTokens || 0))}</span></div>
+          <div class="sc-stat-row"><span class="k">总预估费用</span><span class="v">${escapeHtml(c.priced ? formatCurrency(c.costUsd, settings) : '—')}</span></div>
+        </div>
+      </div>
+      <div class="sc-last-msg">${escapeHtml(c.lastMessage ? `最后消息 ${c.lastMessage}` : '暂无消息预览')}</div>
+    `;
+    card.addEventListener('click', () => openSessionDetail(c.id, c.title));
+    gridEl.appendChild(card);
+  }
+}
+
+async function openSessionDetail(conversationId, titleHint) {
+  const modal = el('detail-modal');
+  if (!modal) return;
+  modal.hidden = false;
+  el('detail-title').textContent = titleHint || conversationId.slice(0, 8);
+  el('detail-subtitle').textContent = '加载中…';
+  el('detail-notice').hidden = true;
+
+  try {
+    const res = await app.callServerTool({
+      name: 'get_conversation_detail',
+      arguments: { conversationId }
+    });
+    const detail = res?.structuredContent;
+    const scan = detail?.scan;
+    const settings = detail?.settings || state.payload?.settings || {};
+    const latest = scan?.latest || null;
+    const isRunning = scan?.cascadeStatus === 'CASCADE_RUN_STATUS_RUNNING';
+    const isCanceled = Boolean(latest && (latest.status === 'canceled' || latest.errorClassification?.kind === 'canceled'));
+    const hasErr = Boolean(latest?.error && !isCanceled);
+
+    el('detail-dot').className = 'dot' + (hasErr ? ' err' : (isRunning ? ' run' : (latest ? ' ok' : '')));
+    el('detail-title').textContent = scan?.title || titleHint || conversationId.slice(0, 8);
+    el('detail-subtitle').textContent = `${latest?.model || '未知模型'} · ${conversationId}`;
+
+    const notice = el('detail-notice');
+    if (isCanceled) {
+      notice.textContent = latest?.used != null
+        ? '上次生成已由用户取消，当前沿用最近一次有效上下文数据'
+        : '上次生成已由用户取消';
+      notice.className = 'notice';
+      notice.hidden = false;
+    } else if (latest?.error) {
+      notice.textContent = latest.error;
+      notice.className = 'notice err';
+      notice.hidden = false;
+    } else if (latest?.compacted) {
+      notice.textContent = `已完成压缩（第 ${latest.checkpointCount || 1} 次）`;
+      notice.className = 'notice';
+      notice.hidden = false;
+    } else {
+      notice.hidden = true;
+    }
+
+    const budget = settings.customBudget || latest?.budget || null;
+    const used = latest?.used ?? null;
+    const pct = (used !== null && budget > 0) ? (used / budget) * 100 : (latest?.percent ?? null);
+    const rem = (used !== null && budget > 0) ? Math.max(0, budget - used) : latest?.remaining;
+
+    el('detail-ctx-headline').textContent = `${used != null ? core.formatTokens(used) : '—'} / ${budget ? core.formatTokens(budget) : '—'}`;
+    el('detail-ctx-pct').textContent = pct != null && Number.isFinite(pct) ? `${pct.toFixed(1)}%` : '—';
+    el('detail-ctx-remaining').textContent = `剩余 ${rem != null ? core.formatTokens(rem) : '—'}`;
+    el('detail-ctx-model').textContent = latest?.model || '—';
+    el('detail-ctx-status').textContent = isCanceled ? (used != null ? '已取消（沿用上次）' : '已取消') : (latest?.status || '—');
+
+    const seg = core.computeContextSegments(latest || {}, budget || 0);
+    el('d-seg-cache').style.width = `${seg.cacheReadPct}%`;
+    el('d-seg-uncached').style.width = `${seg.uncachedInputPct}%`;
+    el('d-seg-write').style.width = `${seg.cacheWritePct}%`;
+    el('d-seg-output').style.width = `${seg.outputPct}%`;
+    el('d-leg-cache').textContent = `缓存读 ${core.formatTokens(seg.cacheReadTokens)}`;
+    el('d-leg-uncached').textContent = `新输入 ${core.formatTokens(seg.uncachedInputTokens)}`;
+    el('d-leg-write').textContent = `写缓存 ${core.formatTokens(seg.cacheWriteTokens)}`;
+    el('d-leg-output').textContent = `输出 ${core.formatTokens(seg.outputTokens)}`;
+
+    el('d-sp-phase').textContent = latest?.speed?.phase === 'settled' ? '已就绪' : '';
+    el('d-sp-stream').textContent = latest?.speed?.displayTps != null ? `${latest.speed.displayTps} tok/s` : '—';
+    el('d-sp-ttft').textContent = core.formatDurationSec(latest?.speed?.ttft);
+    el('d-sp-avg').textContent = scan?.sessionSpeed?.avgTps != null ? `${scan.sessionSpeed.avgTps} tok/s (${scan.sessionSpeed.count})` : '—';
+
+    el('d-ca-reqs').textContent = scan?.sessionCache?.evaluatedRequestCount ? `${scan.sessionCache.cacheHitRequestCount}/${scan.sessionCache.evaluatedRequestCount} 命中` : '';
+    el('d-ca-last').textContent = latest?.cacheHitRate != null ? `${latest.cacheHitRate.toFixed(1)}%` : '—';
+    el('d-ca-session').textContent = scan?.sessionCache?.cacheReadPct != null ? `${scan.sessionCache.cacheReadPct.toFixed(1)}%` : '—';
+    el('d-ca-total-in').textContent = scan?.sessionCache?.totalInput ? core.formatTokens(scan.sessionCache.totalInput) : '—';
+
+    const modelsCard = el('detail-models-card');
+    const modelsList = el('detail-models-list');
+    const sModels = Array.isArray(scan?.sessionModels) ? scan.sessionModels : [];
+    modelsCard.hidden = sModels.length === 0;
+    modelsList.innerHTML = sModels.map((m, i) => `
+      <div class="model-row">
+        <div class="model-row-top">
+          <span class="model-name-lbl"><i class="model-dot" style="background:${MODEL_COLORS[i % MODEL_COLORS.length]}"></i>${escapeHtml(m.model)}</span>
+          <span class="model-val">${escapeHtml(core.formatTokens(m.totalTokens))} · ${m.callCount}次 (${m.sharePct}%)</span>
+        </div>
+      </div>
+    `).join('');
+
+    const recentCard = el('detail-recent-card');
+    const tbody = el('detail-recent-tbody');
+    const recent = Array.isArray(scan?.recentCalls) ? scan.recentCalls.slice(0, 6) : [];
+    recentCard.hidden = recent.length === 0;
+    tbody.innerHTML = recent.map((c, idx) => `
+      <tr>
+        <td>#${idx + 1}</td>
+        <td>${c.totalInput != null ? escapeHtml(core.formatTokens(c.totalInput)) : '—'}</td>
+        <td>${c.cacheReadPct != null ? c.cacheReadPct.toFixed(0) + '%' : '—'}</td>
+        <td>${c.outputTokens ? escapeHtml(core.formatTokens(c.outputTokens)) : '—'}</td>
+        <td>${escapeHtml(core.formatDurationSec(c.ttftSec))}</td>
+        <td>${(c.streamingTps ?? c.tps) != null ? escapeHtml(String(c.streamingTps ?? c.tps)) : '—'}</td>
+      </tr>
+    `).join('');
+  } catch (err) {
+    el('detail-subtitle').textContent = '加载失败';
+    const notice = el('detail-notice');
+    notice.textContent = err?.message || String(err);
+    notice.className = 'notice err';
+    notice.hidden = false;
+  }
+}
+
+function render() {
+  const p = state.payload;
+  const ov = p?.overview || null;
+  const settings = p?.settings || { currency: 'CNY', usdToCny: 7.25, autoRefresh: true };
+  const k = ov?.kpis || {};
+
+  // Header controls
+  document.querySelectorAll('.seg-tab[data-range]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-range') === state.range);
+  });
+  document.querySelectorAll('.seg-tab[data-sort]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-sort') === state.sortBy);
+  });
+
+  el('ver-badge').textContent = `v${p?.version || '1.0.0'}`;
+  el('date-range-pill').textContent = ov?.dateRange ? `${ov.dateRange.startDate} → ${ov.dateRange.endDate}` : '— → —';
+  const clearDateBtn = el('btn-clear-date');
+  if (clearDateBtn) {
+    clearDateBtn.hidden = !state.dateFilter;
+    clearDateBtn.textContent = state.dateFilter ? `日期: ${state.dateFilter} ×` : '';
+  }
+
+  const topErr = state.clientError || (p && p.ok === false ? p.errors?.[0] : null);
+  el('status-dot').className = 'dot' + (topErr ? ' err' : (p?.ok ? ' ok' : ''));
+  const timeStr = p?.fetchedAt ? new Date(p.fetchedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+  el('conn-meta').textContent = `MCP App · ${p?.lsSource === 'env' ? 'LS直连' : (p?.lsSource === 'daemon-hub' ? 'Hub桥接' : '离线')} · ${timeStr}`;
+
+  const notice = el('global-notice');
+  if (topErr) {
+    notice.textContent = topErr;
+    notice.className = 'notice err';
+    notice.hidden = false;
+  } else if (p?.errors?.length) {
+    notice.textContent = p.errors[0];
+    notice.className = 'notice';
+    notice.hidden = false;
+  } else {
+    notice.hidden = true;
+  }
+
+  // Settings sync
+  if (document.activeElement !== el('budget-input')) {
+    el('budget-input').value = settings.customBudget ? String(settings.customBudget) : '';
+  }
+  if (document.activeElement !== el('currency-select')) {
+    el('currency-select').value = settings.currency || 'CNY';
+  }
+  if (document.activeElement !== el('rate-input')) {
+    el('rate-input').value = String(settings.usdToCny || 7.25);
+  }
+  el('opt-auto-refresh').checked = settings.autoRefresh !== false;
+
+  // KPIs
+  el('kpi-sessions').textContent = String(k.totalSessions ?? 0);
+  el('kpi-sessions-sub').textContent = `其中已归档 ${k.archivedSessions ?? 0} 个`;
+  el('kpi-tokens').textContent = core.formatTokens(k.totalTokens || 0);
+  el('kpi-tokens-sub').textContent = `轮次 ${k.totalTurns || 0}`;
+  el('kpi-cost').textContent = formatCurrency(k.totalCostUsd, settings);
+  el('kpi-cost-sub').textContent = `已计价 ${k.pricedSessions || 0}/${k.totalSessionsInScope || 0} 个会话`;
+  el('kpi-cache').textContent = k.cacheHitPct != null ? `${k.cacheHitPct.toFixed(2)}%` : '—';
+  el('kpi-cache-sub').textContent = `含 ${k.cacheSessionCount || 0} 个会话`;
+  el('kpi-tools').textContent = core.formatTokens(k.totalToolCalls || 0);
+  el('kpi-tools-sub').textContent = `工具执行 ${formatDurationHuman(k.toolExecSec || 0)}`;
+  el('kpi-duration').textContent = formatDurationHuman(k.activeDurationSec || 0);
+  el('kpi-duration-sub').textContent = `模型调用 ${core.formatTokens(k.totalModelCalls || 0)}`;
+
+  renderDailyDualChart(ov?.dailySeries, settings);
+  renderDonuts(ov, settings);
+  renderModelUsage(ov?.modelUsage, settings);
+  renderQuotaCard(p?.quota, ov?.modelUsage?.[0]?.model || '');
+  renderHeatmap(ov?.activityHeatmap);
+  renderRankList(el('skills-list'), el('skills-meta'), ov?.skills, '次加载', '暂未检测到技能加载');
+  renderRankList(el('tools-list'), el('tools-meta'), ov?.tools, '次调用', '暂无工具调用记录');
+  renderRankList(el('commands-list'), el('commands-meta'), ov?.commands, '次执行', '暂无命令执行记录');
+  renderSessionsBrowser(ov, settings);
+}
+
+async function refreshSnapshot(force = false) {
+  if (state.inFlight) return;
+  state.inFlight = true;
+  state.loading = true;
+  try {
+    const args = { range: state.range, force: Boolean(force) };
+    if (state.dateFilter) args.dateFilter = state.dateFilter;
+    const res = await app.callServerTool({
+      name: 'get_context_snapshot',
+      arguments: args
+    });
+    if (res?.structuredContent) {
+      state.payload = res.structuredContent;
+      state.clientError = null;
+    }
+  } catch (err) {
+    state.clientError = err?.message || String(err);
+  } finally {
+    state.inFlight = false;
+    state.loading = false;
+    render();
+  }
+}
+
+async function saveSettingsPatch(patch) {
+  try {
+    const res = await app.callServerTool({
+      name: 'save_context_settings',
+      arguments: patch
+    });
+    if (res?.structuredContent?.settings && state.payload) {
+      state.payload.settings = res.structuredContent.settings;
+    }
+    state.clientError = null;
+  } catch (err) {
+    state.clientError = err?.message || String(err);
+  }
+  render();
+}
+
+function bindEvents() {
+  el('btn-settings').addEventListener('click', () => {
+    state.showSettings = !state.showSettings;
+    el('settings-bar').hidden = !state.showSettings;
+    el('btn-settings').classList.toggle('active', state.showSettings);
+  });
+
+  el('btn-refresh').addEventListener('click', () => refreshSnapshot(true));
+  el('btn-clear-date').addEventListener('click', () => {
+    state.dateFilter = null;
+    refreshSnapshot(false);
+  });
+
+  document.querySelectorAll('.seg-tab[data-range]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.range = btn.getAttribute('data-range') || '30d';
+      state.dateFilter = null;
+      refreshSnapshot(false);
+    });
+  });
+
+  document.querySelectorAll('.seg-tab[data-sort]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.sortBy = btn.getAttribute('data-sort') || 'recent';
+      renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+      document.querySelectorAll('.seg-tab[data-sort]').forEach(b => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  el('hm-mode-sessions').addEventListener('click', () => {
+    state.heatmapMode = 'sessions';
+    renderHeatmap(state.payload?.overview?.activityHeatmap);
+  });
+  el('hm-mode-tokens').addEventListener('click', () => {
+    state.heatmapMode = 'tokens';
+    renderHeatmap(state.payload?.overview?.activityHeatmap);
+  });
+
+  el('session-search').addEventListener('input', e => {
+    state.searchQuery = String(e.target.value || '');
+    renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+  });
+
+  el('archive-filter').addEventListener('change', e => {
+    state.archiveFilter = String(e.target.value || 'all');
+    renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+  });
+
+  el('btn-save-budget').addEventListener('click', () => {
+    const raw = Number(el('budget-input').value);
+    if (Number.isFinite(raw) && raw >= 1000) {
+      saveSettingsPatch({ customBudget: Math.round(raw) });
+    }
+  });
+  el('btn-reset-budget').addEventListener('click', () => {
+    el('budget-input').value = '';
+    saveSettingsPatch({ customBudget: null });
+  });
+  el('btn-save-currency').addEventListener('click', () => {
+    const currency = el('currency-select').value === 'USD' ? 'USD' : 'CNY';
+    const rate = Number(el('rate-input').value);
+    saveSettingsPatch({
+      currency,
+      ...(Number.isFinite(rate) && rate >= 0.1 && rate <= 100 ? { usdToCny: rate } : {})
+    });
+  });
+  el('opt-auto-refresh').addEventListener('change', e => {
+    saveSettingsPatch({ autoRefresh: Boolean(e.target.checked) });
+  });
+
+  el('btn-close-detail').addEventListener('click', () => {
+    el('detail-modal').hidden = true;
+  });
+  el('detail-modal').addEventListener('click', e => {
+    if (e.target === el('detail-modal')) el('detail-modal').hidden = true;
+  });
+}
+
+// Register handlers BEFORE connect()
+app.ontoolinput = params => {
+  const args = params?.arguments || {};
+  if (['today', '7d', '30d', 'all'].includes(args.range)) {
+    state.range = args.range;
+  }
+  state.loading = true;
+  render();
+};
+
+app.ontoolresult = result => {
+  if (result?.structuredContent?.overview) {
+    state.payload = result.structuredContent;
+    if (state.payload.overview?.dateRange?.range) {
+      state.range = state.payload.overview.dateRange.range;
+    }
+    state.clientError = null;
+  }
+  state.loading = false;
+  render();
+};
+
+app.ontoolcancelled = () => {
+  state.loading = false;
+  render();
+};
+
+app.onhostcontextchanged = ctx => {
+  applyThemeContext(ctx);
+};
+
+async function boot() {
+  bindEvents();
+  try {
+    await app.connect();
+    applyThemeContext(app.getHostContext());
+  } catch (err) {
+    state.clientError = `MCP App 连接失败: ${err?.message || err}`;
+    render();
+    return;
+  }
+
+  setTimeout(() => {
+    if (!state.payload && !state.inFlight) {
+      refreshSnapshot(false);
+    }
+  }, 250);
+
+  setInterval(() => {
+    const auto = state.payload?.settings?.autoRefresh !== false;
+    if (!document.hidden && auto && !state.inFlight) {
+      refreshSnapshot(false);
+    }
+  }, 10000);
+}
+
+boot();

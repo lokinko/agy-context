@@ -451,20 +451,33 @@
     return { kind: 'failed', serviceLimit: null };
   }
 
+  function hasUsageTokens(u) {
+    if (!u || typeof u !== 'object') return false;
+    const input = num(u.inputTokens) || 0;
+    const cacheWrite = num(u.cacheCreationInputTokens ?? u.cacheWriteTokens ?? u.cacheWriteInputTokens) || 0;
+    const cached = num(u.cacheReadTokens) || 0;
+    const output = num(u.outputTokens) || 0;
+    return input + cacheWrite + cached + output > 0;
+  }
+
   function summarize(metadata, options = {}) {
     const m = metadata?.chatModel;
     if (!m) return null;
+    const prevContext = options.previousValidContext || null;
     const lastRetry = (m.retryInfos || []).at(-1);
-    const error = String(lastRetry?.error || m.error || '').trim();
-    const model = String(m.modelDisplayName || m.responseModel || m.model || options.currentModel || '').trim();
-    const modelRaw = String(m.model || m.modelOrAlias?.model || m.responseModel || m.modelDisplayName || options.currentModel || '').trim();
+    const topError = String(m.error || '').trim();
+    const retryError = String(lastRetry?.error || '').trim();
+    const recoveredAfterRetry = Boolean(!topError && hasUsageTokens(m.usage));
+    const error = recoveredAfterRetry ? '' : String(topError || retryError || '').trim();
+    const model = String(m.modelDisplayName || m.responseModel || m.model || options.currentModel || prevContext?.model || '').trim();
+    const modelRaw = String(m.model || m.modelOrAlias?.model || m.responseModel || m.modelDisplayName || options.currentModel || prevContext?.modelRaw || '').trim();
 
     const classification = error ? classifyRequestError(error) : { kind: 'none', serviceLimit: null };
     const exceeded = classification.kind === 'context_overflow';
     const network = classification.kind === 'network_error';
     const serviceLimit = classification.serviceLimit || null;
 
-    const usage = lastRetry ? lastRetry.usage : m.usage;
+    const usage = recoveredAfterRetry ? m.usage : (lastRetry?.usage || m.usage);
     const input = num(usage?.inputTokens);
     const cacheWrite = num(usage?.cacheCreationInputTokens ?? usage?.cacheWriteTokens ?? usage?.cacheWriteInputTokens);
     const cached = num(usage?.cacheReadTokens);
@@ -473,7 +486,6 @@
     const responseTokens = num(usage?.responseOutputTokens);
     const hasInput = (input || 0) + (cacheWrite || 0) + (cached || 0) > 0;
 
-    const prevContext = options.previousValidContext || null;
     let actual = hasInput && !error ? (input || 0) + (cacheWrite || 0) + (cached || 0) + (output || 0) : null;
     if (actual === null && prevContext && prevContext.actual != null && !exceeded) {
       actual = prevContext.actual;
@@ -561,7 +573,7 @@
       input: effectiveInputTotal,
       rawInput: rawInputOnly,
       uncachedInput: effectiveUncached,
-      cacheWrite: cacheWrite || 0,
+      cacheWrite: hasInput ? (cacheWrite || 0) : (prevContext?.cacheWrite || 0),
       cached: effectiveCached,
       cacheHitRate: cacheHit.cacheReadPct,
       output: output ?? (prevContext?.output ?? null),
@@ -571,7 +583,7 @@
       model,
       modelRaw,
       status,
-      speed
+      speed: speed || (classification.kind === 'canceled' ? (prevContext?.speed || null) : null)
     };
   }
 
@@ -663,7 +675,7 @@
     if (!row || typeof row !== 'object') return null;
     const cm = row.chatModel || {};
     const lastRetry = Array.isArray(cm.retryInfos) && cm.retryInfos.length ? cm.retryInfos[cm.retryInfos.length - 1] : null;
-    const u = lastRetry?.usage || cm.usage || {};
+    const u = (!cm.error && hasUsageTokens(cm.usage)) ? cm.usage : (lastRetry?.usage || cm.usage || {});
     const hasExplicitInput = u.inputTokens !== undefined || row.inputTokens !== undefined || row.input_tokens !== undefined;
     const hasExplicitCache = u.cacheReadTokens !== undefined || row.cacheTokens !== undefined || row.cacheReadTokens !== undefined || row.cache_read_tokens !== undefined;
     const hasExplicitCacheWrite = u.cacheCreationInputTokens !== undefined || u.cacheWriteTokens !== undefined || u.cacheWriteInputTokens !== undefined;
@@ -898,7 +910,7 @@
     for (const g of turnGms) {
       const cm = g?.chatModel || {};
       const lastRetry = (cm.retryInfos || []).at(-1);
-      const usage = lastRetry ? lastRetry.usage : cm.usage;
+      const usage = (!cm.error && hasUsageTokens(cm.usage)) ? cm.usage : (lastRetry?.usage || cm.usage);
       const tSec = parseDurationSec(cm.timeToFirstToken);
       const sSec = parseDurationSec(cm.streamingDuration);
       if (tSec !== null) {

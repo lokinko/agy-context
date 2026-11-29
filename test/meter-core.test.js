@@ -318,4 +318,45 @@ describe('meter-core', () => {
     assert.equal(core.pickQuotaGroupForModel(parsed, 'Claude Opus 5.5 (High)')?.key, 'third_party');
     assert.equal(core.pickQuotaGroupForModel(parsed, 'Unknown Model')?.key, 'gemini');
   });
+
+  it('recovers cleanly when retryInfos failed/canceled but final usage succeeded, and preserves previousValidContext when canceled', () => {
+    const recovered = core.summarize({
+      chatModel: {
+        modelDisplayName: 'Gemini 4 Hydrogen (High)',
+        timeToFirstToken: '0.6s',
+        streamingDuration: '1.5s',
+        retryInfos: [{ error: 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": context canceled by user' }],
+        usage: {
+          inputTokens: 1500,
+          cacheCreationInputTokens: 500,
+          cacheReadTokens: 8000,
+          outputTokens: 300
+        },
+        chatStartMetadata: {
+          contextWindowMetadata: { maxContextTokens: 100000 }
+        }
+      }
+    });
+    assert.equal(recovered.error, '');
+    assert.equal(recovered.status, 'reported');
+    assert.equal(recovered.actual, 10300);
+    assert.equal(recovered.used, 10300);
+
+    const canceled = core.summarize({
+      chatModel: {
+        modelDisplayName: 'Gemini 4 Hydrogen (High)',
+        retryInfos: [{ error: 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": context canceled by user' }]
+      }
+    }, { previousValidContext: recovered });
+    assert.equal(canceled.status, 'canceled');
+    assert.equal(canceled.errorClassification.kind, 'canceled');
+    assert.equal(canceled.actual, 10300);
+    assert.equal(canceled.used, 10300);
+    assert.equal(canceled.budget, 100000);
+    assert.equal(canceled.cached, 8000);
+    assert.equal(canceled.cacheWrite, 500);
+    assert.equal(canceled.cacheHitRate, 80);
+    assert.equal(canceled.model, 'Gemini 4 Hydrogen (High)');
+    assert.equal(canceled.speed.displayTps, recovered.speed.displayTps);
+  });
 });

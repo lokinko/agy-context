@@ -310,7 +310,7 @@ async function install(options = {}) {
       throw new Error(
         `[macOS 完整性保护] ${macIntegrity.reason}。\n` +
         '为避免破坏官方签名或导致客户端启动闪退，默认已中止修改磁盘 app.asar。\n' +
-        '推荐方案: 请改用免改盘守护模式 `node cli.js watch`。\n' +
+        '推荐方案: 先完全退出 Antigravity，再使用免改盘守护模式 `node cli.js watch --relaunch`。\n' +
         '（若明确需强行注入，可追加 `--force-mac-asar` 参数）'
       );
     }

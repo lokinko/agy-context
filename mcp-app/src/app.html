@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>上下文洞察 · Context Viewer</title>
+  <!-- INLINE_STYLE -->
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="dot" id="status-dot"></span>
+        <h1 class="app-title">上下文洞察</h1>
+        <button class="pill-btn" id="btn-settings" type="button">⚙ 插件设置</button>
+        <span class="ver-badge" id="ver-badge">v1.0.0</span>
+        <button class="pill-btn active" id="btn-clear-date" type="button" hidden></button>
+      </div>
+      <div class="topbar-right">
+        <span class="date-range-pill" id="date-range-pill">— → —</span>
+        <div class="seg-tabs" role="group" aria-label="时间范围">
+          <button class="seg-tab" id="range-today" data-range="today" type="button">今天</button>
+          <button class="seg-tab" id="range-7d" data-range="7d" type="button">近 7 天</button>
+          <button class="seg-tab active" id="range-30d" data-range="30d" type="button">近 30 天</button>
+          <button class="seg-tab" id="range-all" data-range="all" type="button">全部</button>
+        </div>
+        <button class="icon-btn" id="btn-refresh" type="button" title="立即刷新">↻</button>
+      </div>
+    </header>
+
+    <section class="settings-bar" id="settings-bar" hidden>
+      <div class="settings-group">
+        <label class="s-label" for="budget-input">自定义上下文预算</label>
+        <input class="s-input" id="budget-input" type="number" min="1000" step="1000" placeholder="如 200000" />
+        <button class="mini-btn" id="btn-save-budget" type="button">保存</button>
+        <button class="mini-btn ghost" id="btn-reset-budget" type="button">重置</button>
+      </div>
+      <div class="settings-group">
+        <label class="s-label" for="currency-select">费用币种</label>
+        <select class="s-select" id="currency-select">
+          <option value="CNY">¥ CNY (人民币)</option>
+          <option value="USD">$ USD (美元)</option>
+        </select>
+        <label class="s-label" for="rate-input">汇率</label>
+        <input class="s-input small" id="rate-input" type="number" min="0.1" max="100" step="0.05" value="7.25" />
+        <button class="mini-btn" id="btn-save-currency" type="button">应用</button>
+      </div>
+      <div class="settings-group">
+        <label class="s-check">
+          <input type="checkbox" id="opt-auto-refresh" checked />
+          <span>自动刷新 (10s)</span>
+        </label>
+        <span class="conn-meta" id="conn-meta">MCP App</span>
+      </div>
+    </section>
+
+    <div class="notice" id="global-notice" hidden></div>
+
+    <!-- Row 1: 6 KPIs + 7-day dual bar chart -->
+    <section class="hero-grid">
+      <div class="kpi-grid">
+        <div class="card kpi-card">
+          <div class="kpi-label">全部会话</div>
+          <div class="kpi-val" id="kpi-sessions">—</div>
+          <div class="kpi-sub" id="kpi-sessions-sub">其中已归档 0 个</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">Token 消耗</div>
+          <div class="kpi-val" id="kpi-tokens">—</div>
+          <div class="kpi-sub" id="kpi-tokens-sub">轮次 0</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">预估费用</div>
+          <div class="kpi-val" id="kpi-cost">—</div>
+          <div class="kpi-sub" id="kpi-cost-sub">已计价 0/0 个会话</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">缓存命中</div>
+          <div class="kpi-val" id="kpi-cache">—</div>
+          <div class="kpi-sub" id="kpi-cache-sub">含 0 个会话</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">工具调用</div>
+          <div class="kpi-val" id="kpi-tools">—</div>
+          <div class="kpi-sub" id="kpi-tools-sub">工具执行 0s</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">活跃时长</div>
+          <div class="kpi-val" id="kpi-duration">—</div>
+          <div class="kpi-sub" id="kpi-duration-sub">模型调用 0</div>
+        </div>
+      </div>
+
+      <div class="card chart-card">
+        <div class="card-hdr">
+          <span class="card-title-txt" id="daily-chart-title">📊 近 7 天用量</span>
+          <span class="muted-note" id="daily-chart-meta"></span>
+        </div>
+        <div class="dual-chart-wrap" id="daily-chart-wrap"></div>
+        <div class="chart-legend-row">
+          <span class="leg-item"><i class="leg-dot" style="background:#3b82f6"></i>Token</span>
+          <span class="leg-item"><i class="leg-dot" style="background:#10b981"></i>费用（仅含支持计价映射的模型）</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Row 2: Token Breakdown + Timing Breakdown -->
+    <section class="donut-grid">
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title-txt">🪙 Token 统计</span>
+        </div>
+        <div class="donut-body">
+          <div class="donut-svg-wrap" id="token-donut"></div>
+          <div class="breakdown-cols" id="token-legend"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title-txt">⏱ 耗时统计</span>
+          <span class="muted-note" id="timing-speed-badge">输出速度 —</span>
+        </div>
+        <div class="donut-body">
+          <div class="donut-svg-wrap" id="timing-donut"></div>
+          <div class="breakdown-cols" id="timing-legend"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Row 3: Per-Model Consumption (preserved) + Account Quota -->
+    <section class="model-quota-grid">
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title-txt">🤖 按模型消耗统计</span>
+          <span class="muted-note" id="model-usage-summary">0 个模型</span>
+        </div>
+        <div class="seg-bar" id="model-usage-bar"></div>
+        <div class="model-list" id="model-usage-list"></div>
+      </div>
+
+      <div class="card" id="quota-card">
+        <div class="card-hdr">
+          <span class="card-title-txt">⚡ 账号额度余量 (5h / 周)</span>
+          <span class="muted-note" id="quota-active-grp"></span>
+        </div>
+        <div class="quota-list" id="quota-list"></div>
+      </div>
+    </section>
+
+    <!-- Row 4: 4-col Insights (Activity Heatmap, Skill Loads, Tool Calls, Commands) -->
+    <section class="insights-4-grid">
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title-txt">🕒 活跃度</span>
+          <div class="mini-seg">
+            <span class="muted-note">按日期筛选</span>
+            <button class="mini-seg-btn" id="hm-mode-sessions" type="button">会话</button>
+            <button class="mini-seg-btn active" id="hm-mode-tokens" type="button">Token 消耗</button>
+          </div>
+        </div>
+        <div class="heatmap-wrap" id="heatmap-wrap"></div>
+        <div class="heatmap-ftr">
+          <span class="muted-note" id="heatmap-hover-tip">点击格子可按日期筛选</span>
+          <div class="hm-scale">
+            <span>少</span>
+            <i class="hm-cell lv-0"></i>
+            <i class="hm-cell lv-1"></i>
+            <i class="hm-cell lv-2"></i>
+            <i class="hm-cell lv-3"></i>
+            <i class="hm-cell lv-4"></i>
+            <span>多</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title-txt">📚 技能加载</span>
+          <span class="muted-note" id="skills-meta">0 个技能 · 0 次加载</span>
+        </div>
+        <div class="rank-list" id="skills-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title-txt">&lt;/&gt; 工具调用</span>
+          <span class="muted-note" id="tools-meta">0 个工具 · 0 次调用</span>
+        </div>
+        <div class="rank-list" id="tools-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title-txt">&gt;_ 命令执行</span>
+          <span class="muted-note" id="commands-meta">0 个程序 · 0 次执行</span>
+        </div>
+        <div class="rank-list" id="commands-list"></div>
+      </div>
+    </section>
+
+    <!-- Row 5: Sessions Browser -->
+    <section class="sessions-section">
+      <div class="sessions-toolbar">
+        <div class="sessions-toolbar-left">
+          <span class="card-title-txt">💬 会话</span>
+          <span class="count-pill" id="sessions-count">0</span>
+          <input class="search-input" id="session-search" type="search" placeholder="搜索标题 / 目录 / 最后消息…" />
+        </div>
+        <div class="sessions-toolbar-right">
+          <select class="s-select" id="archive-filter" aria-label="归档筛选">
+            <option value="all">全部会话 (显示已归档)</option>
+            <option value="active">仅活跃会话</option>
+            <option value="archived">仅已归档</option>
+          </select>
+          <div class="seg-tabs small" role="group" aria-label="排序方式">
+            <button class="seg-tab active" data-sort="recent" type="button">最近更新</button>
+            <button class="seg-tab" data-sort="tokens" type="button">Token 总用量</button>
+            <button class="seg-tab" data-sort="context" type="button">当前上下文</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="project-pills" id="project-pills"></div>
+      <div class="sessions-grid" id="sessions-grid"></div>
+    </section>
+  </div>
+
+  <!-- Session Detail Modal -->
+  <div class="modal-backdrop" id="detail-modal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+      <div class="modal-hdr">
+        <div class="modal-hdr-left">
+          <span class="dot" id="detail-dot"></span>
+          <div>
+            <div class="model-name" id="detail-title">会话详情</div>
+            <div class="conn-meta" id="detail-subtitle">—</div>
+          </div>
+        </div>
+        <button class="icon-btn" id="btn-close-detail" type="button" title="关闭">×</button>
+      </div>
+      <div class="modal-body" id="detail-body">
+        <div class="notice" id="detail-notice" hidden></div>
+        <div class="card">
+          <div class="card-hdr">
+            <span>上下文窗口</span>
+            <span id="detail-ctx-status">—</span>
+          </div>
+          <div class="ctx-top">
+            <span class="ctx-main" id="detail-ctx-headline">— / —</span>
+            <span class="ctx-pct" id="detail-ctx-pct">—</span>
+          </div>
+          <div class="ctx-sub">
+            <span id="detail-ctx-remaining">剩余 —</span>
+            <span id="detail-ctx-model">—</span>
+          </div>
+          <div class="seg-bar">
+            <div class="seg seg-cache" id="d-seg-cache" style="width:0%"></div>
+            <div class="seg seg-uncached" id="d-seg-uncached" style="width:0%"></div>
+            <div class="seg seg-write" id="d-seg-write" style="width:0%"></div>
+            <div class="seg seg-output" id="d-seg-output" style="width:0%"></div>
+          </div>
+          <div class="legend">
+            <span class="leg-item"><i class="leg-swatch" style="background:var(--cache)"></i><span id="d-leg-cache">缓存读 —</span></span>
+            <span class="leg-item"><i class="leg-swatch" style="background:var(--uncached)"></i><span id="d-leg-uncached">新输入 —</span></span>
+            <span class="leg-item"><i class="leg-swatch" style="background:var(--write)"></i><span id="d-leg-write">写缓存 —</span></span>
+            <span class="leg-item"><i class="leg-swatch" style="background:var(--output)"></i><span id="d-leg-output">输出 —</span></span>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hdr"><span>生成速度 &amp; 延迟</span><span id="d-sp-phase"></span></div>
+            <div class="kv"><span class="k">流式速度</span><span class="v" id="d-sp-stream">—</span></div>
+            <div class="kv"><span class="k">首字延迟</span><span class="v" id="d-sp-ttft">—</span></div>
+            <div class="kv"><span class="k">会话均速</span><span class="v" id="d-sp-avg">—</span></div>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><span>缓存命中</span><span id="d-ca-reqs"></span></div>
+            <div class="kv"><span class="k">本次命中</span><span class="v" id="d-ca-last">—</span></div>
+            <div class="kv"><span class="k">会话加权</span><span class="v" id="d-ca-session">—</span></div>
+            <div class="kv"><span class="k">累计输入</span><span class="v" id="d-ca-total-in">—</span></div>
+          </div>
+        </div>
+
+        <div class="card" id="detail-models-card" hidden>
+          <div class="card-hdr"><span>本对话模型消耗</span></div>
+          <div class="model-list" id="detail-models-list"></div>
+        </div>
+
+        <div class="card" id="detail-recent-card" hidden>
+          <div class="card-hdr"><span>最近请求</span></div>
+          <table class="calls">
+            <thead>
+              <tr><th>#</th><th>输入</th><th>缓存%</th><th>输出</th><th>TTFT</th><th>速度</th></tr>
+            </thead>
+            <tbody id="detail-recent-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- INLINE_SCRIPT -->
+</body>
+</html>

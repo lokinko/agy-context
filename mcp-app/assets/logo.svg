@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="agRingGrad" x1="20" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="55%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#A855F7" />
+    </linearGradient>
+    <linearGradient id="agBoltGrad" x1="50" y1="36" x2="78" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  </defs>
+  <circle cx="64" cy="64" r="46" stroke="#64748B" stroke-opacity="0.28" stroke-width="11" />
+  <path d="M64 18 A46 46 0 1 1 24.1 87" stroke="url(#agRingGrad)" stroke-width="11" stroke-linecap="round" />
+  <path d="M69 36 L47 67 H63 L57 92 L81 60 H65 Z" fill="url(#agBoltGrad)" stroke="#0F172A" stroke-opacity="0.22" stroke-width="2" stroke-linejoin="round" />
+</svg>

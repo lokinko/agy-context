@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('os');
 const path = require('path');
 
-const { collect, collectTurnState, collectDailyUsage, collectQuotaSummary, getSettings, saveSettings, appendExternalUsageRecord, readExternalUsageLog, clearCachesForTest } = require('../meter-collector');
+const { collect, collectTurnState, collectDailyUsage, collectQuotaSummary, resolveLatestAndCalls, getSettings, saveSettings, appendExternalUsageRecord, readExternalUsageLog, clearCachesForTest } = require('../meter-collector');
 const { registerMeterIpcHandlers, buildCollectorOptions } = require('../meter-main');
 
 describe('meter-collector', () => {
@@ -762,5 +762,36 @@ describe('meter-collector', () => {
     const quotaRes = await handlers.get('context-meter:quota')(remoteEvent, true);
     assert.equal(quotaRes.ok, true);
     assert.equal(quotaRes.groups[0].fiveHour.remainingPct, 90);
+  });
+
+  it('preserves previousValidContext in resolveLatestAndCalls when the trailing call was canceled', () => {
+    const gmRows = [
+      {
+        invocationId: 'valid-turn',
+        stepIndices: [1],
+        chatModel: {
+          modelDisplayName: 'Gemini 4 Hydrogen (High)',
+          timeToFirstToken: '0.5s',
+          streamingDuration: '2.0s',
+          usage: { inputTokens: 2000, cacheReadTokens: 18000, outputTokens: 400 },
+          chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 200000 } }
+        }
+      },
+      {
+        invocationId: 'canceled-turn',
+        stepIndices: [3],
+        chatModel: {
+          modelDisplayName: 'Gemini 4 Hydrogen (High)',
+          retryInfos: [{ error: 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": context canceled by user' }]
+        }
+      }
+    ];
+    const resolved = resolveLatestAndCalls(gmRows, cascadeId);
+    assert.equal(resolved.latest.status, 'canceled');
+    assert.equal(resolved.latest.used, 20400);
+    assert.equal(resolved.latest.budget, 200000);
+    assert.equal(resolved.latest.cached, 18000);
+    assert.equal(resolved.latest.cacheHitRate, 90);
+    assert.equal(resolved.latest.speed.displayTps, 200);
   });
 });

@@ -20,6 +20,8 @@
     "check": "node cli.js check",
     "restore": "node cli.js restore",
     "build:renderer": "node scripts/build-renderer.js",
+    "build:mcp-app": "node mcp-app/build.js",
+    "install:mcp-plugin": "node mcp-app/build.js && node mcp-app/install-plugin.js",
     "pretest": "node scripts/build-renderer.js",
     "test": "node --test --test-concurrency=1 test/*.test.js"
   },

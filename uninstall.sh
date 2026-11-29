@@ -21,9 +21,14 @@ NODE_EXE=""
 USE_ELECTRON=0
 if ! find_node; then
   for ag_bin in \
+    "/Applications/Antigravity.app/Contents/MacOS/Antigravity" \
     "/Applications/Antigravity.app/Contents/MacOS/Electron" \
+    "$HOME/Applications/Antigravity.app/Contents/MacOS/Antigravity" \
     "$HOME/Applications/Antigravity.app/Contents/MacOS/Electron" \
+    "/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity IDE" \
     "/Applications/Antigravity IDE.app/Contents/MacOS/Electron" \
+    "/Applications/Google Antigravity.app/Contents/MacOS/Google Antigravity" \
+    "/Applications/Google Antigravity.app/Contents/MacOS/Electron" \
     "/opt/antigravity/antigravity" \
     "/usr/lib/antigravity/antigravity"; do
     if [ -x "$ag_bin" ]; then
