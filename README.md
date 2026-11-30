@@ -57,8 +57,8 @@
 适合希望零修改宿主文件、随时在侧边栏打开完整全局统计面板的用户（要求 **Node.js >= 22.4**）：
 
 ```bash
-git clone https://github.com/lokinko/antigravity-context-viewer.git
-cd antigravity-context-viewer
+git clone https://github.com/lokinko/agy-context.git
+cd agy-context
 
 # 1. 安装 mcp-app 构建/运行时依赖（仅首次需要）
 npm --prefix mcp-app ci
@@ -86,7 +86,7 @@ npm run install:mcp-plugin
 
 #### Windows 一键安装 / 卸载
 
-1. 使用 `git clone https://github.com/lokinko/antigravity-context-viewer.git` 获取仓库，或下载 ZIP 后**完整解压到独立文件夹**（切勿直接在压缩包预览窗口中双击运行）。
+1. 使用 `git clone https://github.com/lokinko/agy-context.git` 获取仓库，或下载 ZIP 后**完整解压到独立文件夹**（切勿直接在压缩包预览窗口中双击运行）。
 2. **完全退出 Antigravity**（点击窗口右上角 `×` 可能会最小化到系统托盘，请右键点击系统托盘中的 Antigravity 图标 -> 退出）。
 3. 双击 [install.bat](./install.bat) 完成安装。
    - **自定义安装路径**：若 Antigravity 安装在非默认目录，可在外部终端执行：
