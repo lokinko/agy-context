@@ -7,13 +7,14 @@ const path = require('path');
 const http = require('node:http');
 const { spawn, execFileSync } = require('node:child_process');
 
-const { resolveLsConnection, normalizeLsAddress } = require('../mcp-app/src/ls-client');
+const { resolveLsConnection, normalizeLsAddress, fetchInsightsOverview, discoverDiskConversations } = require('../mcp-app/src/ls-client');
 const { installPlugin } = require('../mcp-app/install-plugin');
 const { lookupModelPricing, estimateCallCostUsd, formatCurrency } = require('../mcp-app/src/pricing');
 const {
   extractSkillLoadsFromSteps,
   extractToolCallsFromSteps,
   extractCommandsFromSteps,
+  buildConversationSearchText,
   computeConversationInsights,
   aggregateInsightsOverview
 } = require('../mcp-app/src/insights-aggregator');
@@ -377,10 +378,22 @@ describe('MCP App plugin (context-viewer)', () => {
     assert.ok(Array.isArray(pluginManifest.suggestedPrompts) && pluginManifest.suggestedPrompts.length <= 3);
 
     const mcpConfig = JSON.parse(fs.readFileSync(path.join(targetDir, 'mcp_config.json'), 'utf8'));
-    assert.deepEqual(mcpConfig.mcpServers['context-viewer'].args, ['${PLUGIN_ROOT}/bin/context-viewer-mcp']);
+    if (process.platform === 'win32') {
+      assert.equal(typeof mcpConfig.mcpServers['context-viewer'].command, 'string');
+      assert.ok(mcpConfig.mcpServers['context-viewer'].command.length > 0);
+      assert.deepEqual(mcpConfig.mcpServers['context-viewer'].args, ['${PLUGIN_ROOT}/bin/server.cjs']);
+    } else {
+      assert.equal(mcpConfig.mcpServers['context-viewer'].command, 'bash');
+      assert.deepEqual(mcpConfig.mcpServers['context-viewer'].args, ['${PLUGIN_ROOT}/bin/context-viewer-mcp']);
+      const launcher = path.join(targetDir, 'bin', 'context-viewer-mcp');
+      execFileSync('bash', ['-n', launcher]);
+    }
 
-    const launcher = path.join(targetDir, 'bin', 'context-viewer-mcp');
-    execFileSync('bash', ['-n', launcher]);
+    const darwinDir = path.join(tmpDir, 'plugin-context-viewer-darwin');
+    installPlugin({ targetDir: darwinDir, platform: 'darwin' });
+    const darwinMcpConfig = JSON.parse(fs.readFileSync(path.join(darwinDir, 'mcp_config.json'), 'utf8'));
+    assert.equal(darwinMcpConfig.mcpServers['context-viewer'].command, 'bash');
+    assert.deepEqual(darwinMcpConfig.mcpServers['context-viewer'].args, ['${PLUGIN_ROOT}/bin/context-viewer-mcp']);
 
     const appHtml = fs.readFileSync(path.join(targetDir, 'assets', 'app.html'), 'utf8');
     assert.ok(appHtml.includes('<!doctype html>'));
@@ -473,5 +486,555 @@ describe('MCP App plugin (context-viewer)', () => {
     } finally {
       child.kill('SIGTERM');
     }
+  });
+
+  it('merges Swarm/subagent sessions into root conversation totals while keeping root context and surfacing subagent names', () => {
+    const rootId = 'dc3dca11-2892-44c3-b4fe-d9b79538cad3';
+    const child1Id = '537c0082-1111-2222-3333-444444444444';
+    const child2Id = '31160545-1111-2222-3333-555555555555';
+    const orphanId = '99999999-aaaa-bbbb-cccc-dddddddddddd';
+    const iso = new Date().toISOString();
+
+    const makeGm = (invId, inputTokens, cacheReadTokens, outputTokens) => ([{
+      invocationId: invId,
+      stepIndices: [0],
+      chatModel: {
+        modelDisplayName: 'Gemini 4 Neon (High)',
+        timeToFirstToken: '0.4s',
+        streamingDuration: '1.0s',
+        usage: { inputTokens, cacheReadTokens, outputTokens },
+        chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 100000 } }
+      }
+    }]);
+
+    const rootRec = computeConversationInsights(
+      {
+        trajectoryId: rootId,
+        annotations: { title: 'Root HTML Dashboard' },
+        stepCount: 10,
+        createdTime: iso,
+        lastModifiedTime: iso
+      },
+      [{ userInput: { userResponse: 'Build dashboard' }, metadata: { createdAt: iso } }],
+      makeGm('r1', 1000, 4000, 200)
+    );
+    const child1Rec = computeConversationInsights(
+      {
+        trajectoryId: child1Id,
+        stepCount: 20,
+        createdTime: iso,
+        lastModifiedTime: iso,
+        trajectoryMetadata: {
+          parentConversationId: rootId,
+          rootConversationId: rootId,
+          subagentSpec: { role: 'Swarm Worker (verifier)', typeName: 'worker' }
+        }
+      },
+      [{ systemMessage: { message: '[swarm] task' }, metadata: { createdAt: iso } }],
+      makeGm('c1', 2000, 6000, 300)
+    );
+    const child2Rec = computeConversationInsights(
+      {
+        trajectoryId: child2Id,
+        stepCount: 15,
+        createdTime: iso,
+        lastModifiedTime: iso,
+        trajectoryMetadata: {
+          parentConversationId: child1Id,
+          rootConversationId: rootId,
+          subagentSpec: { role: 'Dashboard Improvement Worker', typeName: 'DeepCoderImprovementWorker' }
+        }
+      },
+      [{ systemMessage: { message: '[subagent] task' }, metadata: { createdAt: iso } }],
+      makeGm('c2', 500, 1500, 100)
+    );
+    const orphanRec = computeConversationInsights(
+      {
+        trajectoryId: orphanId,
+        stepCount: 5,
+        createdTime: iso,
+        lastModifiedTime: iso,
+        trajectoryMetadata: {
+          parentConversationId: '00000000-0000-0000-0000-000000000000',
+          subagentSpec: { role: 'Orphan Worker' }
+        }
+      },
+      [{ systemMessage: { message: 'orphan' }, metadata: { createdAt: iso } }],
+      makeGm('o1', 100, 200, 50)
+    );
+
+    assert.equal(child1Rec.title, 'Swarm Worker (verifier)');
+    assert.equal(child2Rec.title, 'Dashboard Improvement Worker');
+    assert.equal(orphanRec.title, 'Orphan Worker');
+
+    const overview = aggregateInsightsOverview([rootRec, child1Rec, child2Rec, orphanRec], { range: '30d' });
+    // Root + 2 descendants merge into 1 main session; orphan stays standalone -> 2 total sessions
+    assert.equal(overview.kpis.totalSessions, 2);
+    assert.equal(overview.conversations.length, 2);
+
+    const rootView = overview.conversations.find(c => c.id === rootId);
+    assert.ok(rootView);
+    // Tokens: root (5200) + child1 (8300) + child2 (2100) = 15600
+    assert.equal(rootView.totalTokens, 15600);
+    assert.equal(rootView.steps, 45);
+    // Context window stays strictly on the main conversation (5200), not summed with subagents
+    assert.equal(rootView.latestContext.used, 5200);
+    assert.equal(rootView.subagentCount, 2);
+    assert.equal(rootView.subagentTokens, 10400);
+    assert.deepEqual(rootView.subagents.map(s => s.title), ['Swarm Worker (verifier)', 'Dashboard Improvement Worker']);
+    // Global KPI totalTokens = merged root (15600) + orphan (350) = 15950 (zero double-counting)
+    assert.equal(overview.kpis.totalTokens, 15950);
+
+    const distHtml = fs.readFileSync(path.join(__dirname, '..', 'mcp-app', 'dist', 'app.html'), 'utf8');
+    assert.ok(distHtml.includes('id="btn-refresh"'));
+    assert.ok(distHtml.includes('id="btn-sessions-refresh"'));
+    assert.ok(distHtml.includes('id="detail-subagents-card"'));
+    assert.ok(distHtml.includes('>刷新<'));
+  });
+
+  it('discovers historical disk conversations omitted by GetAllCascadeTrajectories and caches by mtime/size', async () => {
+    const diskId = 'dddddddd-1111-2222-3333-444444444444';
+    const convDir = path.join(tmpDir, 'conversations');
+    const annDir = path.join(tmpDir, 'annotations');
+    const stateDir = path.join(tmpDir, 'disk-state');
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.mkdirSync(annDir, { recursive: true });
+
+    fs.writeFileSync(path.join(convDir, `${diskId}.db`), 'dummy-sqlite-content');
+    fs.writeFileSync(
+      path.join(annDir, `${diskId}.pbtxt`),
+      'title:"Historical Offline Session"\nlast_user_view_time:{seconds:1796000000}\n'
+    );
+
+    const diskMap = discoverDiskConversations({ conversationsDir: convDir, annotationsDir: annDir, stateDir });
+    assert.equal(diskMap.has(diskId), true);
+    assert.equal(diskMap.get(diskId).annotation.title, 'Historical Offline Session');
+
+    let diskTrajectoryCalls = 0;
+    const diskServer = http.createServer((req, res) => {
+      if (req.method !== 'POST' || !req.url.startsWith('/exa.language_server_pb.LanguageServerService/')) {
+        res.writeHead(404);
+        return res.end();
+      }
+      const method = req.url.split('/').pop();
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (method === 'GetAllCascadeTrajectories') {
+          // Intentionally omit diskId from in-memory LS list!
+          return res.end(JSON.stringify({ trajectorySummaries: {} }));
+        }
+        if (method === 'GetCascadeTrajectory' && parsed.cascadeId === diskId) {
+          diskTrajectoryCalls++;
+          const iso = new Date().toISOString();
+          return res.end(JSON.stringify({
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastModifiedTime: iso,
+            numTotalSteps: 2,
+            numTotalGeneratorMetadata: 1,
+            trajectory: {
+              steps: [
+                { userInput: { userResponse: 'historical question' }, metadata: { createdAt: iso } },
+                { plannerResponse: { response: 'historical answer' }, metadata: { createdAt: iso, completedAt: iso } }
+              ],
+              generatorMetadata: [
+                {
+                  invocationId: 'disk-gm-1',
+                  stepIndices: [1],
+                  chatModel: {
+                    modelDisplayName: 'Gemini 4 Neon (High)',
+                    usage: { inputTokens: 1200, cacheReadTokens: 3000, outputTokens: 200 },
+                    chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 100000 } }
+                  }
+                }
+              ]
+            }
+          }));
+        }
+        if (method === 'RetrieveUserQuotaSummary') {
+          return res.end(JSON.stringify({ response: { groups: [] } }));
+        }
+        return res.end('{}');
+      });
+    });
+
+    await new Promise(r => diskServer.listen(0, '127.0.0.1', r));
+    const port = diskServer.address().port;
+    try {
+      const commonOpts = {
+        env: { ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok-disk' },
+        conversationsDir: convDir,
+        annotationsDir: annDir,
+        stateDir,
+        syncBudgetMs: 0
+      };
+
+      const pass1 = await fetchInsightsOverview({ range: '30d' }, commonOpts);
+      assert.equal(pass1.payload.ok, true);
+      assert.equal(pass1.payload.overview.kpis.totalSessions, 1);
+      assert.equal(pass1.payload.overview.conversations[0].id, diskId);
+      assert.equal(pass1.payload.overview.conversations[0].title, 'Historical Offline Session');
+      assert.equal(pass1.payload.overview.conversations[0].totalTokens, 4400);
+      assert.equal(pass1.payload.syncStatus.pending, 0);
+      assert.equal(diskTrajectoryCalls, 1);
+
+      // Second call hits disk (mtime, size) cache cleanly with 0 extra GetCascadeTrajectory RPCs
+      const pass2 = await fetchInsightsOverview({ range: '30d' }, commonOpts);
+      assert.equal(pass2.payload.overview.kpis.totalSessions, 1);
+      assert.equal(diskTrajectoryCalls, 1);
+    } finally {
+      await new Promise(r => diskServer.close(r));
+    }
+  });
+
+  it('discovers archived and subagent conversations via ConversationService and falls back cleanly on 404', async () => {
+    const rootId = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const archId = 'bbbbbbbb-1111-2222-3333-444444444444';
+    const subId = 'cccccccc-1111-2222-3333-444444444444';
+    const projUuid = '29bbd502-3996-4d81-b43c-5d6a0fd9ee2f';
+    const iso = new Date().toISOString();
+    const stateDir = path.join(tmpDir, 'convsvc-state');
+
+    const svcServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (parsed.parentConversationId === rootId) {
+            return res.end(JSON.stringify({
+              conversations: [{
+                id: subId,
+                metadata: { createTime: iso, projectId: projUuid, parentConversationId: rootId, rootConversationId: rootId },
+                annotations: {},
+                state: { runState: 'RUN_STATE_IDLE', updateTime: iso }
+              }]
+            }));
+          }
+          return res.end(JSON.stringify({
+            conversations: [
+              {
+                id: rootId,
+                metadata: { createTime: iso, projectId: projUuid, rootConversationId: rootId },
+                annotations: { title: 'Root Active Session' },
+                state: { runState: 'RUN_STATE_IDLE', updateTime: iso }
+              },
+              {
+                id: archId,
+                metadata: { createTime: iso, projectId: projUuid, rootConversationId: archId },
+                annotations: { title: 'Archived Historical Session', archived: true },
+                state: { runState: 'RUN_STATE_IDLE', updateTime: iso }
+              }
+            ]
+          }));
+        }
+        if (req.url.startsWith('/exa.language_server_pb.LanguageServerService/')) {
+          const method = req.url.split('/').pop();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (method === 'GetAllCascadeTrajectories') {
+            return res.end(JSON.stringify({
+              trajectorySummaries: {
+                [rootId]: {
+                  summary: 'Root Active Session',
+                  status: 'CASCADE_RUN_STATUS_IDLE',
+                  stepCount: 2,
+                  lastModifiedTime: iso,
+                  workspaces: [{ workspaceFolderAbsoluteUri: 'file:///d:/code/my-real-repo' }]
+                }
+              }
+            }));
+          }
+          if (method === 'GetCascadeTrajectory') {
+            const cid = parsed.cascadeId;
+            if (cid === rootId) {
+              return res.end(JSON.stringify({
+                status: 'CASCADE_RUN_STATUS_IDLE',
+                lastModifiedTime: iso,
+                numTotalSteps: 2,
+                numTotalGeneratorMetadata: 1,
+                trajectory: {
+                  metadata: { projectId: projUuid, rootConversationId: rootId },
+                  steps: [
+                    { userInput: { userResponse: 'spawn child' }, metadata: { createdAt: iso } },
+                    {
+                      type: 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT',
+                      metadata: {
+                        createdAt: iso,
+                        startedAt: iso,
+                        completedAt: iso,
+                        toolCall: { name: 'invoke_subagent', argumentsJson: '{}' }
+                      }
+                    }
+                  ],
+                  generatorMetadata: [{
+                    invocationId: 'gm-root',
+                    stepIndices: [1],
+                    chatModel: {
+                      modelDisplayName: 'Gemini 4 Carbon (Medium)',
+                      usage: { inputTokens: 1000, cacheReadTokens: 2000, outputTokens: 150, thinkingOutputTokens: 50, responseOutputTokens: 100 },
+                      chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 100000 } }
+                    }
+                  }]
+                }
+              }));
+            }
+            if (cid === archId) {
+              return res.end(JSON.stringify({
+                status: 'CASCADE_RUN_STATUS_IDLE',
+                lastModifiedTime: iso,
+                numTotalSteps: 1,
+                numTotalGeneratorMetadata: 1,
+                trajectory: {
+                  metadata: { projectId: projUuid, rootConversationId: archId },
+                  steps: [{ userInput: { userResponse: 'archived prompt' }, metadata: { createdAt: iso } }],
+                  generatorMetadata: [{
+                    invocationId: 'gm-arch',
+                    stepIndices: [0],
+                    chatModel: {
+                      modelDisplayName: 'Gemini 4 Neon (High)',
+                      usage: { inputTokens: 500, cacheReadTokens: 1000, outputTokens: 100 }
+                    }
+                  }]
+                }
+              }));
+            }
+            if (cid === subId) {
+              return res.end(JSON.stringify({
+                status: 'CASCADE_RUN_STATUS_IDLE',
+                lastModifiedTime: iso,
+                numTotalSteps: 1,
+                numTotalGeneratorMetadata: 1,
+                trajectory: {
+                  metadata: {
+                    projectId: projUuid,
+                    parentConversationId: rootId,
+                    rootConversationId: rootId,
+                    subagentSpec: { role: 'Child Verifier' }
+                  },
+                  steps: [{ systemMessage: { message: 'verify' }, metadata: { createdAt: iso } }],
+                  generatorMetadata: [{
+                    invocationId: 'gm-sub',
+                    stepIndices: [0],
+                    chatModel: {
+                      modelDisplayName: 'Gemini 4 Carbon (Medium)',
+                      usage: { inputTokens: 300, cacheReadTokens: 700, outputTokens: 80 }
+                    }
+                  }]
+                }
+              }));
+            }
+          }
+          if (method === 'RetrieveUserQuotaSummary') {
+            return res.end(JSON.stringify({ response: { groups: [] } }));
+          }
+          return res.end('{}');
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise(r => svcServer.listen(0, '127.0.0.1', r));
+    const port = svcServer.address().port;
+    try {
+      const { payload } = await fetchInsightsOverview(
+        { range: '30d' },
+        {
+          env: { ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok-svc' },
+          stateDir,
+          disableDiskScan: true,
+          syncBudgetMs: 0
+        }
+      );
+      assert.equal(payload.ok, true);
+      assert.equal(payload.overview.kpis.totalSessions, 2);
+      assert.equal(payload.overview.kpis.archivedSessions, 1);
+      const archConv = payload.overview.conversations.find(c => c.id === archId);
+      assert.ok(archConv);
+      assert.equal(archConv.archived, true);
+      // Inherited project name across shared projectId!
+      assert.equal(archConv.projectName, 'my-real-repo');
+      const rootConv = payload.overview.conversations.find(c => c.id === rootId);
+      assert.equal(rootConv.subagentCount, 1);
+      assert.equal(rootConv.subagents[0].title, 'Child Verifier');
+      // Gemini 4 Carbon is now priced and thinkingTokens is preserved on modelUsage
+      const carbonModel = payload.overview.modelUsage.find(m => m.model === 'Gemini 4 Carbon (Medium)');
+      assert.ok(carbonModel);
+      assert.equal(carbonModel.priced, true);
+      assert.equal(carbonModel.thinkingTokens, 50);
+    } finally {
+      await new Promise(r => svcServer.close(r));
+    }
+  });
+
+  it('uses real messagePrompts, step timings, heredoc-safe command parsing, skillMetadata, and dynamic chart days', () => {
+    assert.equal(lookupModelPricing('Gemini 4 Carbon (Medium)').id, 'gemini-4-carbon');
+    assert.equal(lookupModelPricing('Gemini 4 Argon (Low)').id, 'gemini-4-argon');
+    assert.equal(lookupModelPricing('GPT-OSS 120B').id, 'gpt-oss');
+
+    const t0 = '2026-11-30T10:00:00.000Z';
+    const tGenEnd = '2026-11-30T10:00:01.200Z';
+    const tExecEnd = '2026-11-30T10:00:04.200Z';
+    const steps = [
+      { userInput: { userResponse: 'audit scripts' }, metadata: { createdAt: t0 } },
+      {
+        type: 'CORTEX_STEP_TYPE_VIEW_FILE',
+        viewFile: {
+          absolutePathUri: 'file:///C:/Users/demo/.gemini/antigravity/builtin/skills/native_swarm/SKILL.md',
+          isSkillFile: true,
+          skillMetadata: { name: 'swarm' },
+          numBytes: 7000
+        },
+        metadata: { createdAt: t0, finishedGeneratingAt: tGenEnd, startedAt: tGenEnd, completedAt: tExecEnd, toolCall: { name: 'read_file' } }
+      },
+      {
+        type: 'CORTEX_STEP_TYPE_RUN_COMMAND',
+        runCommand: {
+          commandLine: [
+            'node -e "const x = 1; const y = 2;"',
+            'python3 - <<\'EOF\'\nfrom os import path\nimport sys\ndef foo():\n  return 1\nEOF',
+            'git status && npm.cmd test'
+          ].join('\n')
+        },
+        metadata: { createdAt: t0, finishedGeneratingAt: tGenEnd, startedAt: tGenEnd, completedAt: tExecEnd, toolCall: { name: 'run_command' } }
+      },
+      {
+        type: 'CORTEX_STEP_TYPE_GENERIC',
+        metadata: {
+          createdAt: t0,
+          startedAt: t0,
+          completedAt: '2026-11-30T12:00:00.000Z',
+          toolCall: { name: 'schedule' }
+        }
+      },
+      {
+        plannerResponse: { response: 'verified', thinking: 'checked', toolCalls: [{ id: 'a' }] },
+        metadata: { createdAt: t0, completedAt: tExecEnd }
+      }
+    ];
+
+    const skills = extractSkillLoadsFromSteps(steps);
+    assert.equal(skills.counts.swarm, 1);
+    assert.equal(skills.textTokensEstimate, 2000);
+
+    const cmds = extractCommandsFromSteps(steps);
+    assert.equal(cmds.counts.node, 1);
+    assert.equal(cmds.counts.python3, 1);
+    assert.equal(cmds.counts.git, 1);
+    assert.equal(cmds.counts.npm, 1);
+    assert.equal(cmds.counts.const, undefined);
+    assert.equal(cmds.counts.from, undefined);
+    assert.equal(cmds.counts.import, undefined);
+    assert.equal(cmds.counts.def, undefined);
+    assert.equal(cmds.counts.return, undefined);
+
+    const tools = extractToolCallsFromSteps(steps);
+    // Overlapping [tGenEnd, tExecEnd] (3s each) merge to 3s; passive 2h schedule timer is excluded from exec time
+    assert.equal(tools.mergedExecSec, 3);
+
+    const gmRows = [{
+      invocationId: 'gm-real-1',
+      stepIndices: [1, 2, 4],
+      createdAt: t0,
+      chatModel: {
+        modelDisplayName: 'Gemini 4 Neon (High)',
+        timeToFirstToken: '1.0s',
+        streamingDuration: '4.2s',
+        promptSections: [{ title: 'identity', content: 'You are Antigravity.' }],
+        tools: [{ name: 'read_file' }],
+        messagePrompts: [
+          { source: 'CHAT_MESSAGE_SOURCE_USER', prompt: '<USER_REQUEST>hi</USER_REQUEST>', numTokens: 50, stepIdx: 0 },
+          { source: 'CHAT_MESSAGE_SOURCE_USER', prompt: 'The following is a <SYSTEM_MESSAGE>', numTokens: 150 },
+          { source: 'CHAT_MESSAGE_SOURCE_TOOL', prompt: 'skill', numTokens: 1200, stepIdx: 1 },
+          { source: 'CHAT_MESSAGE_SOURCE_TOOL', prompt: 'ok', numTokens: 300, stepIdx: 2 },
+          { source: 'CHAT_MESSAGE_SOURCE_SYSTEM', prompt: 'verified', thinking: 'checked', toolCalls: [{ name: 'read_file' }], numTokens: 400, stepIdx: 4 }
+        ],
+        usage: {
+          inputTokens: 1000,
+          cacheReadTokens: 3000,
+          outputTokens: 400,
+          thinkingOutputTokens: 150,
+          responseOutputTokens: 250
+        },
+        chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } }
+      }
+    }];
+
+    const conv = computeConversationInsights(
+      {
+        trajectoryId: 'eeeeeeee-1111-2222-3333-444444444444',
+        createdTime: t0,
+        lastModifiedTime: tExecEnd,
+        trajectoryMetadata: {
+          workspaceUris: ['file:///d%3A/Users/Desktop/home/code/coding_space/antigravity-context-viewer']
+        }
+      },
+      steps,
+      gmRows
+    );
+
+    assert.equal(conv.projectName, 'antigravity-context-viewer');
+    assert.equal(conv.timing.toolArgsSec, 1.2);
+    assert.equal(conv.timing.toolExecSec, 3);
+    assert.equal(conv.tokenWeights.user, 50);
+    assert.equal(conv.tokenWeights.injected, 150);
+    assert.equal(conv.tokenWeights.skill, 1200);
+    assert.ok(conv.tokenWeights.system + conv.tokenWeights.definitions > 0);
+
+    const ov30 = aggregateInsightsOverview([conv], { range: '30d', todayKey: '2026-11-30' });
+    assert.equal(ov30.dailySeries.length, 30);
+    assert.equal(ov30.tokenBreakdown.items.find(i => i.key === 'thinking').tokens, 150);
+    assert.equal(ov30.tokenBreakdown.items.find(i => i.key === 'assistant').tokens, 250);
+
+    const ov1 = aggregateInsightsOverview([conv], { range: 'today', todayKey: '2026-11-30' });
+    assert.equal(ov1.dailySeries.length, 1);
+  });
+
+  it('indexes cleaned user and assistant content into searchText across merged subagents', () => {
+    const t0 = '2026-11-30T10:00:00Z';
+    const rootSteps = [
+      {
+        userInput: {
+          userResponse: '<CONTEXT_SUMMARY>old summary noise</CONTEXT_SUMMARY><SYSTEM_MESSAGE>hidden sys noise</SYSTEM_MESSAGE><USER_REQUEST>如何修复 SSH 远端账本去重问题</USER_REQUEST>'
+        },
+        metadata: { createdAt: t0 }
+      },
+      {
+        plannerResponse: { response: '可以通过 originScopeKey 隔离远端缓存并合并到 ledger' },
+        metadata: { createdAt: t0 }
+      }
+    ];
+    const rawSearch = buildConversationSearchText(rootSteps);
+    assert.ok(!rawSearch.includes('old summary noise'));
+    assert.ok(!rawSearch.includes('hidden sys noise'));
+    assert.ok(rawSearch.includes('SSH 远端账本去重问题'));
+    assert.ok(rawSearch.includes('originScopeKey'));
+
+    const rootConv = computeConversationInsights(
+      { trajectoryId: 'aaaaaaaa-0000-0000-0000-000000000001', summary: 'SSH Support', createdTime: t0, lastModifiedTime: t0 },
+      rootSteps,
+      []
+    );
+    const childConv = computeConversationInsights(
+      {
+        trajectoryId: 'aaaaaaaa-0000-0000-0000-000000000002',
+        createdTime: t0,
+        lastModifiedTime: t0,
+        trajectoryMetadata: {
+          parentConversationId: rootConv.id,
+          subagentSpec: { role: 'Verifier' }
+        }
+      },
+      [{ userInput: { userResponse: '检查 electron sessionFetch 超时重试' }, metadata: { createdAt: t0 } }],
+      []
+    );
+
+    const ov = aggregateInsightsOverview([rootConv, childConv], { range: '30d', todayKey: '2026-11-30' });
+    assert.equal(ov.conversations.length, 1);
+    assert.ok(ov.conversations[0].searchText.includes('SSH 远端账本去重问题'));
+    assert.ok(ov.conversations[0].searchText.includes('sessionFetch 超时重试'));
   });
 });

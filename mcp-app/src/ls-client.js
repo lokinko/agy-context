@@ -1,11 +1,12 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const http = require('http');
 const https = require('https');
 const { normalizeLoopbackOrigin, discoverLiveDaemonHubs } = require('../../local-api');
-const { getStateDir } = require('../../asar-engine');
+const { getStateDir, isIsolatedTestPath } = require('../../asar-engine');
 const { formatTokens, formatDurationSec, formatCountdownSec, pickQuotaGroupForModel } = require('../../meter-core');
 const {
   PROJECT_VERSION,
@@ -15,16 +16,23 @@ const {
   getSettings,
   saveSettings
 } = require('../../meter-collector');
-const { computeConversationInsights, aggregateInsightsOverview } = require('./insights-aggregator');
+const {
+  resolveConversationTitle,
+  computeConversationInsights,
+  aggregateInsightsOverview
+} = require('./insights-aggregator');
 const { formatCurrency } = require('./pricing');
 
 const UUID_RE = /^[a-f\d-]{36}$/i;
-const INSIGHTS_CACHE_VERSION = 1;
+const INSIGHTS_CACHE_VERSION = 5;
+const DEFAULT_SYNC_BUDGET_MS = 12000;
 const DEFAULT_INSIGHTS_UI_SETTINGS = {
   currency: 'CNY',
   usdToCny: 7.25,
   autoRefresh: true
 };
+const _httpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+const _httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 8, rejectUnauthorized: false });
 
 function normalizeLsAddress(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -77,26 +85,28 @@ function resolveLsConnection(options = {}) {
   return tryEnv() || tryDaemon();
 }
 
-function callLsMethod(conn, method, body = {}, options = {}) {
+function callRpcEndpoint(conn, serviceName, method, body = {}, options = {}) {
   if (!conn || !conn.origin || !conn.csrfToken) {
     return Promise.reject(new Error('Language Server 连接信息未就绪'));
   }
-  const timeoutMs = Number.isFinite(Number(options.timeoutMs)) ? Number(options.timeoutMs) : 10000;
-  const url = `${conn.origin}/exa.language_server_pb.LanguageServerService/${method}`;
+  const timeoutMs = Number.isFinite(Number(options.timeoutMs)) ? Number(options.timeoutMs) : 25000;
+  const url = `${conn.origin}/${serviceName}/${method}`;
   const payload = JSON.stringify(body || {});
-  const transport = url.startsWith('https:') ? https : http;
+  const isHttps = url.startsWith('https:');
+  const transport = isHttps ? https : http;
 
   return new Promise((resolve, reject) => {
     const req = transport.request(
       url,
       {
-        agent: false,
+        agent: isHttps ? _httpsAgent : _httpAgent,
         rejectUnauthorized: false,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Connect-Protocol-Version': '1',
           'x-codeium-csrf-token': conn.csrfToken,
+          'x-antigravity-csrf-token': conn.csrfToken,
           'Content-Length': Buffer.byteLength(payload)
         }
       },
@@ -119,6 +129,14 @@ function callLsMethod(conn, method, body = {}, options = {}) {
     req.on('error', reject);
     req.end(payload);
   });
+}
+
+function callLsMethod(conn, method, body = {}, options = {}) {
+  return callRpcEndpoint(conn, 'exa.language_server_pb.LanguageServerService', method, body, options);
+}
+
+function callConversationService(conn, method, body = {}, options = {}) {
+  return callRpcEndpoint(conn, 'product.v1.ConversationService', method, body, options);
 }
 
 function resolveStateDir(options = {}) {
@@ -178,27 +196,332 @@ function saveInsightsUiSettings(patch = {}, options = {}) {
   };
 }
 
+function parseProtoJsonString(rawQuoted) {
+  try {
+    return JSON.parse(`"${rawQuoted}"`);
+  } catch {
+    return String(rawQuoted || '').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+}
+
+function readAnnotationPbtxt(annotationsDir, id) {
+  if (!annotationsDir || !id) return null;
+  try {
+    const filePath = path.join(annotationsDir, `${id}.pbtxt`);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const titleMatch = raw.match(/\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    const title = titleMatch ? parseProtoJsonString(titleMatch[1]).trim() : '';
+    const archived = /\barchived\s*:\s*true\b/.test(raw);
+    return { title, archived };
+  } catch {
+    return null;
+  }
+}
+
+function readSqliteConversationSummaries(summariesDbPath) {
+  const result = new Map();
+  if (!summariesDbPath || !fs.existsSync(summariesDbPath)) return result;
+  let db = null;
+  try {
+    const { DatabaseSync } = require('node:' + 'sqlite');
+    if (typeof DatabaseSync !== 'function') return result;
+    db = new DatabaseSync(summariesDbPath, { open: true, readOnly: true });
+    try {
+      const rows = db.prepare(
+        'SELECT conversation_id, title, step_count, last_modified_time, workspace_uris, status, project_id, parent_conversation_id, nesting_depth FROM conversation_summaries'
+      ).all();
+      for (const r of rows || []) {
+        const cid = String(r?.conversation_id || '').trim();
+        if (!UUID_RE.test(cid)) continue;
+        result.set(cid, {
+          title: String(r.title || '').trim(),
+          stepCount: Number(r.step_count ?? 0) || 0,
+          lastModifiedTime: String(r.last_modified_time || '').trim(),
+          workspaceUris: String(r.workspace_uris || '').trim(),
+          status: String(r.status || '').trim(),
+          projectId: String(r.project_id || '').trim(),
+          parentConversationId: String(r.parent_conversation_id || '').trim(),
+          nestingDepth: Number(r.nesting_depth ?? 0) || 0
+        });
+      }
+    } catch {}
+    try {
+      const parents = db.prepare('SELECT conversation_id, parent_id FROM conversation_parents').all();
+      for (const p of parents || []) {
+        const cid = String(p?.conversation_id || '').trim();
+        const pid = String(p?.parent_id || '').trim();
+        if (!UUID_RE.test(cid) || !UUID_RE.test(pid)) continue;
+        const prev = result.get(cid) || {};
+        if (!prev.parentConversationId) {
+          result.set(cid, { ...prev, parentConversationId: pid });
+        }
+      }
+    } catch {}
+  } catch {
+    return result;
+  } finally {
+    try { db?.close?.(); } catch {}
+  }
+  return result;
+}
+
+function parseWorkspaceUrisList(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  let uris = [];
+  if (raw.startsWith('[')) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) uris = arr.map(x => String(x || '').trim()).filter(Boolean);
+    } catch {}
+  }
+  if (!uris.length) {
+    uris = raw.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean);
+  }
+  return uris.map(uri => ({ workspaceFolderAbsoluteUri: uri }));
+}
+
+function discoverDiskConversations(options = {}) {
+  const out = new Map();
+  if (options.disableDiskScan === true) return out;
+  const hasExplicitDir = Boolean(options.conversationsDir || options.antigravityDir);
+  const stateDir = resolveStateDir(options);
+  if (!hasExplicitDir && (isIsolatedTestPath(stateDir) || Boolean(process.env.NODE_TEST_CONTEXT))) {
+    return out;
+  }
+
+  const agDir = options.antigravityDir
+    ? path.resolve(String(options.antigravityDir))
+    : path.join(os.homedir(), '.gemini', 'antigravity');
+  const conversationsDir = options.conversationsDir
+    ? path.resolve(String(options.conversationsDir))
+    : path.join(agDir, 'conversations');
+  const annotationsDir = options.annotationsDir
+    ? path.resolve(String(options.annotationsDir))
+    : path.join(agDir, 'annotations');
+  const summariesDbPath = options.summariesDbPath
+    ? path.resolve(String(options.summariesDbPath))
+    : path.join(agDir, 'conversation_summaries.db');
+
+  let files = [];
+  try {
+    if (!fs.existsSync(conversationsDir)) return out;
+    files = fs.readdirSync(conversationsDir);
+  } catch {
+    return out;
+  }
+
+  // Prefer .db over .pb per conversation UUID
+  const fileMap = new Map();
+  for (const fname of files) {
+    const m = String(fname || '').match(/^([a-f\d-]{36})\.(db|pb)$/i);
+    if (!m) continue;
+    const id = m[1];
+    const ext = m[2].toLowerCase();
+    const prev = fileMap.get(id);
+    if (!prev || (prev.ext !== 'db' && ext === 'db')) {
+      fileMap.set(id, { ext, fullPath: path.join(conversationsDir, fname) });
+    }
+  }
+
+  const sqliteMap = fileMap.size > 0 ? readSqliteConversationSummaries(summariesDbPath) : new Map();
+
+  for (const [id, info] of fileMap.entries()) {
+    try {
+      const st = fs.statSync(info.fullPath);
+      if (!st.isFile() || st.size <= 0) continue;
+      out.set(id, {
+        id,
+        diskMtimeMs: Math.round(st.mtimeMs),
+        diskSize: st.size,
+        sqliteMeta: sqliteMap.get(id) || null,
+        annotation: readAnnotationPbtxt(annotationsDir, id)
+      });
+    } catch {}
+  }
+  return out;
+}
+
+function mapConversationRunStateToStatus(runState) {
+  const s = String(runState || '').trim().toUpperCase();
+  if (s === 'RUN_STATE_RUNNING' || s === 'RUN_STATE_CANCELLING') return 'CASCADE_RUN_STATUS_RUNNING';
+  if (s === 'RUN_STATE_IDLE') return 'CASCADE_RUN_STATUS_IDLE';
+  return s || null;
+}
+
+async function listAllConversationsViaService(conn, options = {}) {
+  const conversations = [];
+  let pageToken = '';
+  const maxPages = 10;
+  for (let page = 0; page < maxPages; page++) {
+    try {
+      const body = {
+        pageSize: 100,
+        includeArchived: options.includeArchived !== false,
+        ...(options.parentConversationId !== undefined ? { parentConversationId: options.parentConversationId } : {}),
+        ...(pageToken ? { pageToken } : {})
+      };
+      const res = await callConversationService(conn, 'ListConversations', body, options);
+      const batch = Array.isArray(res?.conversations) ? res.conversations : [];
+      conversations.push(...batch);
+      pageToken = String(res?.nextPageToken || '').trim();
+      if (!pageToken) break;
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (/HTTP (?:404|405|501)\b|unimplemented|not found/i.test(msg)) {
+        return null;
+      }
+      if (page === 0) return null;
+      break;
+    }
+  }
+  return conversations;
+}
+
+function buildSummaryFromConversationItem(c, existing = null) {
+  const base = existing && typeof existing === 'object' ? existing : {};
+  const meta = c?.metadata || {};
+  const ann = c?.annotations || {};
+  const st = c?.state || {};
+  const existingTm = base.trajectoryMetadata || {};
+
+  const mergedTm = {
+    ...existingTm,
+    ...(meta.createTime && !existingTm.createdAt ? { createdAt: meta.createTime } : {}),
+    ...(meta.projectId ? { projectId: meta.projectId } : {}),
+    ...(meta.parentConversationId ? { parentConversationId: meta.parentConversationId } : {}),
+    ...(meta.rootConversationId ? { rootConversationId: meta.rootConversationId } : {})
+  };
+
+  const mergedAnn = {
+    ...(base.annotations || {}),
+    ...ann
+  };
+
+  const status = base.status || mapConversationRunStateToStatus(st.runState);
+  const lastModifiedTime = String(base.lastModifiedTime || st.updateTime || meta.createTime || base.createdTime || '');
+  const createdTime = String(base.createdTime || meta.createTime || lastModifiedTime);
+
+  return {
+    ...base,
+    trajectoryId: c.id,
+    summary: base.summary || st.summary || undefined,
+    status,
+    createdTime,
+    lastModifiedTime,
+    annotations: mergedAnn,
+    trajectoryMetadata: mergedTm
+  };
+}
+
 async function listConversationSummaries(conn, options = {}) {
-  const raw = await callLsMethod(conn, 'GetAllCascadeTrajectories', {}, options);
+  const [raw, convSvcList] = await Promise.all([
+    callLsMethod(conn, 'GetAllCascadeTrajectories', {}, options),
+    listAllConversationsViaService(conn, options)
+  ]);
   const summaries = raw?.trajectorySummaries && typeof raw.trajectorySummaries === 'object'
     ? raw.trajectorySummaries
     : {};
-  const list = [];
+  const diskMap = discoverDiskConversations(options);
+  const byId = new Map();
+
   for (const [id, s] of Object.entries(summaries)) {
     if (!UUID_RE.test(id) || !s || typeof s !== 'object') continue;
+    const disk = diskMap.get(id) || null;
+    const mergedAnn = (disk?.annotation && (disk.annotation.title || disk.annotation.archived))
+      ? {
+          ...(s.annotations || {}),
+          ...(s.annotations?.title ? {} : (disk.annotation.title ? { title: disk.annotation.title } : {})),
+          ...(s.annotations?.archived !== undefined ? {} : (disk.annotation.archived ? { archived: true } : {}))
+        }
+      : s.annotations;
     const lastModifiedTime = String(s.lastModifiedTime || s.createdTime || '');
-    const mtimeMs = Date.parse(lastModifiedTime) || 0;
-    list.push({ id, summary: { ...s, trajectoryId: id }, mtimeMs });
+    const mtimeMs = Date.parse(lastModifiedTime) || disk?.diskMtimeMs || 0;
+    byId.set(id, {
+      id,
+      fromLs: true,
+      hasKnownStepCount: s.stepCount !== undefined && s.stepCount !== null,
+      diskMtimeMs: disk?.diskMtimeMs || null,
+      diskSize: disk?.diskSize || null,
+      summary: {
+        ...s,
+        ...(mergedAnn ? { annotations: mergedAnn } : {}),
+        trajectoryId: id
+      },
+      mtimeMs
+    });
   }
+
+  const convSvcSupported = Array.isArray(convSvcList);
+  if (convSvcSupported) {
+    for (const c of convSvcList) {
+      if (!c?.id || !UUID_RE.test(c.id)) continue;
+      const prev = byId.get(c.id);
+      const disk = diskMap.get(c.id) || null;
+      const mergedSummary = buildSummaryFromConversationItem(c, prev?.summary || null);
+      const lastModifiedTime = String(mergedSummary.lastModifiedTime || mergedSummary.createdTime || '');
+      const mtimeMs = Date.parse(lastModifiedTime) || prev?.mtimeMs || disk?.diskMtimeMs || 0;
+      byId.set(c.id, {
+        id: c.id,
+        fromLs: true,
+        hasKnownStepCount: Boolean(prev?.hasKnownStepCount),
+        diskMtimeMs: prev?.diskMtimeMs || disk?.diskMtimeMs || null,
+        diskSize: prev?.diskSize || disk?.diskSize || null,
+        summary: mergedSummary,
+        mtimeMs
+      });
+    }
+  }
+
+  for (const [id, disk] of diskMap.entries()) {
+    if (byId.has(id)) continue;
+    const sq = disk.sqliteMeta || {};
+    const ann = disk.annotation || {};
+    const lastModifiedTime = sq.lastModifiedTime || new Date(disk.diskMtimeMs).toISOString();
+    const mtimeMs = Date.parse(lastModifiedTime) || disk.diskMtimeMs || 0;
+    const workspaces = parseWorkspaceUrisList(sq.workspaceUris);
+    const parentId = sq.parentConversationId && UUID_RE.test(sq.parentConversationId) ? sq.parentConversationId : null;
+    byId.set(id, {
+      id,
+      fromLs: false,
+      hasKnownStepCount: false,
+      diskMtimeMs: disk.diskMtimeMs,
+      diskSize: disk.diskSize,
+      summary: {
+        trajectoryId: id,
+        fromDisk: true,
+        summary: sq.title || ann.title || '',
+        stepCount: sq.stepCount || 0,
+        status: sq.status || 'CASCADE_RUN_STATUS_IDLE',
+        lastModifiedTime,
+        ...(workspaces.length ? { workspaces } : {}),
+        ...((ann.title || ann.archived) ? {
+          annotations: {
+            ...(ann.title ? { title: ann.title } : {}),
+            ...(ann.archived ? { archived: true } : {})
+          }
+        } : {}),
+        ...((parentId || sq.projectId) ? {
+          trajectoryMetadata: {
+            ...(sq.projectId ? { projectId: sq.projectId } : {}),
+            ...(parentId ? { parentConversationId: parentId } : {})
+          }
+        } : {})
+      },
+      mtimeMs
+    });
+  }
+
+  const list = Array.from(byId.values()).map(item => ({ ...item, convSvcSupported }));
   list.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return list.slice(0, 60);
+  return list.slice(0, 500);
 }
 
 async function listConversations(conn, options = {}) {
   const rows = await listConversationSummaries(conn, options);
   return rows.slice(0, 30).map(({ id, summary }) => ({
     id,
-    title: String(summary.annotations?.title || summary.summary || id.slice(0, 8)).trim(),
+    title: resolveConversationTitle(summary, null, id),
     status: summary.status || null,
     stepCount: Number(summary.stepCount ?? 0),
     lastModifiedTime: String(summary.lastModifiedTime || summary.createdTime || '')
@@ -216,35 +539,51 @@ async function fetchFullConversationData(conn, id, summary, options = {}) {
   const gmRows = Array.isArray(trajectory.generatorMetadata) ? trajectory.generatorMetadata.slice() : [];
 
   const totalSteps = Number(head?.numTotalSteps ?? summary?.stepCount ?? steps.length);
-  while (steps.length < totalSteps) {
-    const prev = steps.length;
-    const page = await callLsMethod(conn, 'GetCascadeTrajectorySteps', {
-      cascadeId: id,
-      stepOffset: prev,
-      trajectoryVerbosity: 1
-    }, options);
-    const batch = Array.isArray(page?.steps) ? page.steps : [];
-    if (!batch.length) break;
-    steps.push(...batch);
-    if (steps.length <= prev) break;
-  }
-
   const totalGm = Number(head?.numTotalGeneratorMetadata ?? gmRows.length);
-  while (gmRows.length < totalGm) {
-    const prev = gmRows.length;
-    const page = await callLsMethod(conn, 'GetCascadeTrajectoryGeneratorMetadata', {
-      cascadeId: id,
-      generatorMetadataOffset: prev,
-      includeMessages: false
-    }, options);
-    const batch = Array.isArray(page?.generatorMetadata) ? page.generatorMetadata : [];
-    if (!batch.length) break;
-    gmRows.push(...batch);
-    if (gmRows.length <= prev) break;
-  }
+
+  const loadRemainingSteps = async () => {
+    while (steps.length < totalSteps) {
+      const prev = steps.length;
+      const page = await callLsMethod(conn, 'GetCascadeTrajectorySteps', {
+        cascadeId: id,
+        stepOffset: prev,
+        trajectoryVerbosity: 1
+      }, options);
+      const batch = Array.isArray(page?.steps) ? page.steps : [];
+      if (!batch.length) break;
+      steps.push(...batch);
+      if (steps.length <= prev) break;
+    }
+  };
+
+  const loadRemainingGm = async () => {
+    while (gmRows.length < totalGm) {
+      const prev = gmRows.length;
+      const page = await callLsMethod(conn, 'GetCascadeTrajectoryGeneratorMetadata', {
+        cascadeId: id,
+        generatorMetadataOffset: prev,
+        includeMessages: false
+      }, options);
+      const batch = Array.isArray(page?.generatorMetadata) ? page.generatorMetadata : [];
+      if (!batch.length) break;
+      gmRows.push(...batch);
+      if (gmRows.length <= prev) break;
+    }
+  };
+
+  await Promise.all([loadRemainingSteps(), loadRemainingGm()]);
+
+  const mergedTm = (summary?.trajectoryMetadata || head?.trajectory?.metadata)
+    ? { ...(summary?.trajectoryMetadata || {}), ...(head?.trajectory?.metadata || {}) }
+    : undefined;
 
   return computeConversationInsights(
-    { ...summary, status: head?.status || summary?.status, lastModifiedTime: head?.lastModifiedTime || summary?.lastModifiedTime },
+    {
+      ...summary,
+      ...(mergedTm ? { trajectoryMetadata: mergedTm } : {}),
+      status: head?.status || summary?.status,
+      lastModifiedTime: head?.lastModifiedTime || summary?.lastModifiedTime
+    },
     steps,
     gmRows,
     { id }
@@ -299,9 +638,13 @@ async function fetchInsightsOverview(args = {}, options = {}) {
   const errors = [];
 
   const cachePath = path.join(stateDir, 'insights-cache.json');
-  const rawCache = readJsonSafe(cachePath, { version: INSIGHTS_CACHE_VERSION, entries: {} });
-  const cacheEntries = rawCache?.version === INSIGHTS_CACHE_VERSION && rawCache?.entries && typeof rawCache.entries === 'object'
+  const rawCache = readJsonSafe(cachePath, { version: INSIGHTS_CACHE_VERSION, entries: {}, childrenByRoot: {} });
+  const cacheValid = rawCache?.version === INSIGHTS_CACHE_VERSION;
+  const cacheEntries = cacheValid && rawCache?.entries && typeof rawCache.entries === 'object'
     ? rawCache.entries
+    : {};
+  const childrenByRootCache = cacheValid && rawCache?.childrenByRoot && typeof rawCache.childrenByRoot === 'object'
+    ? rawCache.childrenByRoot
     : {};
 
   let conn = resolveLsConnection(options);
@@ -328,42 +671,196 @@ async function fetchInsightsOverview(args = {}, options = {}) {
 
   let cacheDirty = false;
   let convRecords = [];
+  let pendingCount = 0;
 
   if (conn && summaries.length > 0) {
-    const records = await runWithConcurrency(summaries, 4, async ({ id, summary }) => {
+    const cacheHits = [];
+    const toFetch = [];
+
+    const classifyItem = item => {
+      const { id, summary, fromLs, hasKnownStepCount, diskMtimeMs, diskSize } = item;
       const stepCount = Number(summary.stepCount ?? 0);
       const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
       const status = String(summary.status || '');
       const cached = cacheEntries[id];
       const isRunning = status === 'CASCADE_RUN_STATUS_RUNNING';
 
-      if (
-        !force &&
-        !isRunning &&
-        cached &&
-        cached.stepCount === stepCount &&
-        cached.lastModifiedTime === lastModifiedTime &&
-        cached.status === status &&
-        cached.record
-      ) {
-        return cached.record;
-      }
+      const lsCacheHit = fromLs !== false &&
+        cached?.lastModifiedTime === lastModifiedTime &&
+        cached?.status === status &&
+        (!hasKnownStepCount || cached?.stepCount === stepCount);
+      const diskCacheHit = fromLs === false &&
+        diskMtimeMs &&
+        cached?.diskMtimeMs === diskMtimeMs &&
+        cached?.diskSize === diskSize;
 
-      try {
-        const record = await fetchFullConversationData(conn, id, summary, options);
-        cacheEntries[id] = { stepCount, lastModifiedTime, status, record };
-        cacheDirty = true;
-        return record;
-      } catch (err) {
-        if (cached?.record) return cached.record;
-        errors.push(`会话 ${id.slice(0, 8)} 采集失败: ${err?.message || err}`);
-        return null;
+      if (!force && !isRunning && cached?.record && (lsCacheHit || diskCacheHit)) {
+        const syncedRecord = {
+          ...cached.record,
+          archived: Boolean(summary?.annotations?.archived ?? cached.record.archived),
+          ...(summary?.annotations?.title ? { title: String(summary.annotations.title).trim() } : {})
+        };
+        cacheHits.push(syncedRecord);
+      } else {
+        toFetch.push(item);
       }
-    });
-    convRecords = records.filter(Boolean);
+    };
+
+    for (const item of summaries) {
+      classifyItem(item);
+    }
+
+    const syncBudgetMs = Number.isFinite(Number(options.syncBudgetMs))
+      ? Number(options.syncBudgetMs)
+      : DEFAULT_SYNC_BUDGET_MS;
+    const fetchStartMs = Date.now();
+    const fetchBatch = async items => {
+      let cursor = 0;
+      let fetchedThisPass = 0;
+      const fetchedRecords = new Array(items.length);
+      const concurrency = Math.min(4, items.length);
+      const runners = Array.from({ length: concurrency }, async () => {
+        while (cursor < items.length) {
+          if (fetchedThisPass > 0 && syncBudgetMs > 0 && (Date.now() - fetchStartMs) >= syncBudgetMs) {
+            break;
+          }
+          const idx = cursor++;
+          const { id, summary, diskMtimeMs, diskSize } = items[idx];
+          const stepCount = Number(summary.stepCount ?? 0);
+          const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
+          const status = String(summary.status || '');
+          const cached = cacheEntries[id];
+          try {
+            const record = await fetchFullConversationData(conn, id, summary, options);
+            cacheEntries[id] = {
+              stepCount: Number(record?.steps ?? stepCount),
+              lastModifiedTime: String(record?.lastModifiedTime || lastModifiedTime),
+              status: String(record?.status || status),
+              ...(diskMtimeMs ? { diskMtimeMs, diskSize } : {}),
+              record
+            };
+            cacheDirty = true;
+            fetchedThisPass++;
+            fetchedRecords[idx] = record;
+            if (fetchedThisPass % 8 === 0) {
+              try {
+                writeJsonAtomicSync(cachePath, {
+                  version: INSIGHTS_CACHE_VERSION,
+                  entries: cacheEntries,
+                  childrenByRoot: childrenByRootCache
+                });
+                cacheDirty = false;
+              } catch {}
+            }
+          } catch (err) {
+            if (cached?.record) {
+              fetchedRecords[idx] = cached.record;
+            } else {
+              errors.push(`会话 ${id.slice(0, 8)} 采集失败: ${err?.message || err}`);
+            }
+          }
+        }
+      });
+      await Promise.all(runners);
+      return {
+        records: fetchedRecords.filter(Boolean),
+        pending: Math.max(0, items.length - cursor)
+      };
+    };
+
+    if (toFetch.length > 0) {
+      const primaryRes = await fetchBatch(toFetch);
+      pendingCount += primaryRes.pending;
+      convRecords = [...cacheHits, ...primaryRes.records];
+    } else {
+      convRecords = cacheHits;
+    }
+
+    // Discover historical child/subagent sessions via ConversationService for root conversations that spawned subagents
+    const convSvcSupported = summaries.some(s => s.convSvcSupported);
+    if (convSvcSupported && (syncBudgetMs <= 0 || (Date.now() - fetchStartMs) < syncBudgetMs)) {
+      const loadedIds = new Set(convRecords.map(r => r.id));
+      const rootCandidates = convRecords.filter(r => !r.isSubagent && r.hasSubagentCalls);
+      const childSummaryQueue = [];
+
+      await runWithConcurrency(rootCandidates, 4, async rootRec => {
+        const cachedRootChildren = childrenByRootCache[rootRec.id];
+        const isRunning = rootRec.status === 'CASCADE_RUN_STATUS_RUNNING';
+        let childItems = null;
+        if (
+          !force &&
+          !isRunning &&
+          cachedRootChildren &&
+          cachedRootChildren.lastModifiedTime === rootRec.lastModifiedTime &&
+          Array.isArray(cachedRootChildren.items)
+        ) {
+          childItems = cachedRootChildren.items;
+        } else {
+          const fetched = await listAllConversationsViaService(conn, {
+            ...options,
+            includeArchived: true,
+            parentConversationId: rootRec.id
+          });
+          if (Array.isArray(fetched)) {
+            childItems = fetched;
+            childrenByRootCache[rootRec.id] = {
+              lastModifiedTime: rootRec.lastModifiedTime,
+              items: fetched
+            };
+            cacheDirty = true;
+          }
+        }
+        if (Array.isArray(childItems)) {
+          for (const ch of childItems) {
+            if (!ch?.id || !UUID_RE.test(ch.id) || loadedIds.has(ch.id)) continue;
+            loadedIds.add(ch.id);
+            childSummaryQueue.push({
+              id: ch.id,
+              fromLs: true,
+              hasKnownStepCount: false,
+              summary: buildSummaryFromConversationItem(ch, null)
+            });
+          }
+        }
+      });
+
+      if (childSummaryQueue.length > 0) {
+        const childHits = [];
+        const childToFetch = [];
+        for (const item of childSummaryQueue) {
+          const { id, summary } = item;
+          const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
+          const status = String(summary.status || '');
+          const cached = cacheEntries[id];
+          const isRunning = status === 'CASCADE_RUN_STATUS_RUNNING';
+          if (
+            !force &&
+            !isRunning &&
+            cached?.record &&
+            cached?.lastModifiedTime === lastModifiedTime &&
+            cached?.status === status
+          ) {
+            childHits.push(cached.record);
+          } else {
+            childToFetch.push(item);
+          }
+        }
+        convRecords.push(...childHits);
+        if (childToFetch.length > 0) {
+          const childRes = await fetchBatch(childToFetch);
+          pendingCount += childRes.pending;
+          convRecords.push(...childRes.records);
+        }
+      }
+    }
+
     if (cacheDirty) {
       try {
-        writeJsonAtomicSync(cachePath, { version: INSIGHTS_CACHE_VERSION, entries: cacheEntries });
+        writeJsonAtomicSync(cachePath, {
+          version: INSIGHTS_CACHE_VERSION,
+          entries: cacheEntries,
+          childrenByRoot: childrenByRootCache
+        });
       } catch {}
     }
   } else if (Object.keys(cacheEntries).length > 0) {
@@ -408,6 +905,11 @@ async function fetchInsightsOverview(args = {}, options = {}) {
     version: PROJECT_VERSION,
     lsSource: conn?.source || null,
     activeConversationId,
+    syncStatus: {
+      total: summaries.length,
+      loaded: convRecords.length,
+      pending: pendingCount
+    },
     overview,
     quota,
     settings,
@@ -491,6 +993,9 @@ module.exports = {
   normalizeLsAddress,
   resolveLsConnection,
   callLsMethod,
+  callConversationService,
+  listAllConversationsViaService,
+  discoverDiskConversations,
   listConversations,
   pickActiveConversationId,
   fetchInsightsOverview,

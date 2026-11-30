@@ -919,4 +919,109 @@ describe('renderer build & smoke test', () => {
     assert.equal(sr.getElementById('ctx-status').textContent, '已取消（沿用上次）');
     sandbox.__AGContextMeter.dispose();
   });
+
+  it('hides the capsule pill on non-conversation Dashboard views without composer or route UUID', async () => {
+    const coreCode = fs.readFileSync(path.join(__dirname, '..', 'meter-core.js'), 'utf8');
+    const rendererCode = fs.readFileSync(path.join(__dirname, '..', 'meter-renderer.js'), 'utf8');
+
+    function makeSimpleEl(tag) {
+      const attrs = new Map();
+      const children = [];
+      const classSet = new Set();
+      const el = {
+        tagName: String(tag || 'DIV').toUpperCase(),
+        id: '',
+        hidden: false,
+        style: {},
+        children,
+        parentElement: null,
+        _textContent: '',
+        classList: {
+          add: (...c) => c.forEach(x => classSet.add(x)),
+          remove: (...c) => c.forEach(x => classSet.delete(x)),
+          toggle: (c, force) => { if (force === undefined ? !classSet.has(c) : force) classSet.add(c); else classSet.delete(c); },
+          contains: (c) => classSet.has(c)
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        appendChild: (ch) => { ch.parentElement = el; children.push(ch); return ch; },
+        remove: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getBoundingClientRect: () => ({ top: 0, left: 0, right: 800, bottom: 32, width: 800, height: 32 }),
+        addEventListener: () => {},
+        attachShadow: () => {
+          const idMap = new Map();
+          el.shadowRoot = {
+            _innerHTML: '',
+            get innerHTML() { return this._innerHTML; },
+            set innerHTML(html) {
+              this._innerHTML = String(html);
+              const re = /\bid="([^"]+)"/g;
+              let m;
+              while ((m = re.exec(this._innerHTML)) !== null) {
+                if (!idMap.has(m[1])) {
+                  const node = makeSimpleEl('div');
+                  node.id = m[1];
+                  if (m[1] === 'panel') node.hidden = true;
+                  idMap.set(m[1], node);
+                }
+              }
+            },
+            getElementById: (id) => idMap.get(id) || null
+          };
+          return el.shadowRoot;
+        },
+        get textContent() { return this._textContent; },
+        set textContent(v) { this._textContent = String(v); },
+        get innerHTML() { return ''; },
+        set innerHTML(v) { children.length = 0; },
+        get isConnected() { return Boolean(el.parentElement); }
+      };
+      return el;
+    }
+
+    const body = makeSimpleEl('body');
+    const sandbox = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      location: { origin: 'http://127.0.0.1:41000', pathname: '/apps/context-viewer', hash: '', search: '' },
+      MutationObserver: class { observe() {} disconnect() {} },
+      document: {
+        hidden: false,
+        body,
+        documentElement: body,
+        createElement: makeSimpleEl,
+        getElementById: (id) => body.children.find(c => c.id === id) || null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        removeEventListener: () => {}
+      },
+      window: null,
+      globalThis: null,
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    sandbox.getComputedStyle = () => ({ backgroundColor: 'rgb(24, 24, 27)' });
+    sandbox.contextMeterAPI = {
+      getSettings: async () => ({ ok: true, settings: {} }),
+      saveSettings: async (p) => ({ ok: true, settings: p }),
+      getDailyUsage: async () => ({ ok: true })
+    };
+
+    vm.runInNewContext(coreCode + '\n' + rendererCode, sandbox);
+    await new Promise(r => setTimeout(r, 20));
+
+    const host = sandbox.document.getElementById('ag-context-meter');
+    assert.ok(host);
+    assert.equal(host.hidden, true);
+    assert.equal(host.style.display, 'none');
+    sandbox.__AGContextMeter.dispose();
+  });
 });

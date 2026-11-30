@@ -19,8 +19,18 @@ const MODEL_PRICING_TIERS = [
   },
   {
     id: 'gemini-4-neon',
-    patterns: [/gemini[-\s]*4.*neon/i, /gemini.*neon/i, /gemini[-\s]*3.*pro/i, /gemini[-\s]*2\.5.*pro/i, /gemini.*pro/i],
+    patterns: [/gemini[-\s]*4.*neon/i, /orchestrator.*neon/i, /gemini.*neon/i, /gemini[-\s]*3.*pro/i, /gemini[-\s]*2\.5.*pro/i, /gemini.*pro/i],
     rates: { input: 1.25, cacheRead: 0.125, cacheWrite: 1.5625, output: 10.0 }
+  },
+  {
+    id: 'gemini-4-carbon',
+    patterns: [/gemini[-\s]*4.*carbon/i, /orchestrator.*carbon/i],
+    rates: { input: 0.6, cacheRead: 0.06, cacheWrite: 0.75, output: 5.0 }
+  },
+  {
+    id: 'gemini-4-argon',
+    patterns: [/gemini[-\s]*4.*argon/i, /orchestrator.*argon/i],
+    rates: { input: 0.25, cacheRead: 0.025, cacheWrite: 0.3125, output: 2.0 }
   },
   {
     id: 'gemini-4-hydrogen',
@@ -31,6 +41,11 @@ const MODEL_PRICING_TIERS = [
     id: 'gemini-flash',
     patterns: [/gemini.*flash/i, /gemini[-\s]*3\.\d+/i, /gemini[-\s]*2\.5/i],
     rates: { input: 0.3, cacheRead: 0.03, cacheWrite: 0.375, output: 2.5 }
+  },
+  {
+    id: 'gpt-oss',
+    patterns: [/gpt[-\s]*oss/i],
+    rates: { input: 0.2, cacheRead: 0.05, cacheWrite: 0.2, output: 0.8 }
   },
   {
     id: 'gpt-6-codex',

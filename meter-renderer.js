@@ -1,7 +1,7 @@
 (function () {
   const METER_VERSION = '1.0.0';
   const METER_DISPLAY_VERSION = '1.0.0';
-  const BUILD_ID = '1dbed4b63fa2';
+  const BUILD_ID = '3e58a081bf92';
   const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
   const MODEL_COLORS = ['#3b82f6', '#10b981', '#a855f7', '#f59e0b', '#ec4899', '#06b6d4'];
 
@@ -1133,6 +1133,7 @@ table.calls td:first-child { text-align: left; color: var(--muted); }
 
     const modelTrigger = findComposerModelTrigger();
     if (modelTrigger && modelTrigger.parentElement) {
+      host.hidden = false;
       syncHostFont(modelTrigger);
       const slot = findComposerHorizontalSlot(modelTrigger);
       const parent = slot.parent;
@@ -1157,6 +1158,20 @@ table.calls td:first-child { text-align: left; color: var(--muted); }
       return;
     }
 
+    if (!extractRouteUuid()) {
+      state.mountMode = 'hidden';
+      state.open = false;
+      const panelEl = el('panel');
+      if (panelEl) panelEl.hidden = true;
+      host.hidden = true;
+      host.style.display = 'none';
+      if (!host.parentElement && document.body) {
+        document.body.appendChild(host);
+      }
+      return;
+    }
+
+    host.hidden = false;
     wrap?.classList.remove('in-composer');
     host.style.display = '';
     host.style.alignItems = '';
@@ -2021,6 +2036,7 @@ table.calls td:first-child { text-align: left; color: var(--muted); }
 
   const onRouteChange = () => {
     nextPollAt = 0;
+    mountHost();
     void refresh(false);
   };
   window.addEventListener('popstate', onRouteChange);

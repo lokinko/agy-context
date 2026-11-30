@@ -995,7 +995,9 @@ async function collect(origin, id, options = {}) {
       const { full, steps, gmRows, totalGm } = loaded;
       const trajectory = full.trajectory || {};
       const session = analyzeSteps(steps);
-      const title = String(full.title || trajectory.title || full.metadata?.title || trajectory.metadata?.title || session.firstUserTitle || inc?.title || '').trim();
+      const spec = full.trajectoryMetadata?.subagentSpec || trajectory.metadata?.subagentSpec || null;
+      const specName = spec?.role || spec?.displayName || spec?.name || spec?.typeName || '';
+      const title = String(full.title || trajectory.title || full.metadata?.title || trajectory.metadata?.title || specName || session.firstUserTitle || inc?.title || '').trim();
       _turnStateGmCountCache.set(`${scopeKey}|${id.toLowerCase()}`, gmRows.length);
 
       const fallbackDate = full.lastModifiedTime || full.createdTime || trajectory.metadata?.createdAt || inc?.fallbackDate || new Date().toISOString();

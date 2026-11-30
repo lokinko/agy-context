@@ -21,6 +21,7 @@ function installPlugin(options = {}) {
   const rootDir = __dirname;
   const repoRoot = path.resolve(rootDir, '..');
   const targetDir = options.targetDir || parseTargetDir();
+  const platform = options.platform || process.platform;
   const distDir = path.join(rootDir, 'dist');
   const appHtmlSrc = path.join(distDir, 'app.html');
   const serverSrc = path.join(distDir, 'server.cjs');
@@ -51,12 +52,25 @@ function installPlugin(options = {}) {
   };
   fs.writeFileSync(path.join(targetDir, 'plugin.json'), JSON.stringify(pluginJson, null, 2) + '\n', 'utf8');
 
+  let mcpServerEntry;
+  if (platform === 'win32') {
+    const nodeCommand = options.nodeExecPath
+      || (!process.versions?.electron && process.execPath ? process.execPath : 'node');
+    mcpServerEntry = {
+      command: nodeCommand,
+      args: ['${PLUGIN_ROOT}/bin/server.cjs'],
+      ...(process.versions?.electron && !options.nodeExecPath ? { env: { ELECTRON_RUN_AS_NODE: '1' } } : {})
+    };
+  } else {
+    mcpServerEntry = {
+      command: 'bash',
+      args: ['${PLUGIN_ROOT}/bin/context-viewer-mcp']
+    };
+  }
+
   const mcpConfig = {
     mcpServers: {
-      'context-viewer': {
-        command: 'bash',
-        args: ['${PLUGIN_ROOT}/bin/context-viewer-mcp']
-      }
+      'context-viewer': mcpServerEntry
     }
   };
   fs.writeFileSync(path.join(targetDir, 'mcp_config.json'), JSON.stringify(mcpConfig, null, 2) + '\n', 'utf8');

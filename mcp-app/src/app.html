@@ -24,7 +24,7 @@
           <button class="seg-tab active" id="range-30d" data-range="30d" type="button">近 30 天</button>
           <button class="seg-tab" id="range-all" data-range="all" type="button">全部</button>
         </div>
-        <button class="icon-btn" id="btn-refresh" type="button" title="立即刷新">↻</button>
+        <button class="pill-btn refresh-btn" id="btn-refresh" type="button" title="强制刷新全部统计与会话列表"><span class="refresh-ico" aria-hidden="true">↻</span><span class="refresh-lbl">刷新</span></button>
       </div>
     </header>
 
@@ -56,41 +56,42 @@
 
     <div class="notice" id="global-notice" hidden></div>
 
-    <!-- Row 1: 6 KPIs + 7-day dual bar chart -->
-    <section class="hero-grid">
-      <div class="kpi-grid">
-        <div class="card kpi-card">
-          <div class="kpi-label">全部会话</div>
-          <div class="kpi-val" id="kpi-sessions">—</div>
-          <div class="kpi-sub" id="kpi-sessions-sub">其中已归档 0 个</div>
-        </div>
-        <div class="card kpi-card">
-          <div class="kpi-label">Token 消耗</div>
-          <div class="kpi-val" id="kpi-tokens">—</div>
-          <div class="kpi-sub" id="kpi-tokens-sub">轮次 0</div>
-        </div>
-        <div class="card kpi-card">
-          <div class="kpi-label">预估费用</div>
-          <div class="kpi-val" id="kpi-cost">—</div>
-          <div class="kpi-sub" id="kpi-cost-sub">已计价 0/0 个会话</div>
-        </div>
-        <div class="card kpi-card">
-          <div class="kpi-label">缓存命中</div>
-          <div class="kpi-val" id="kpi-cache">—</div>
-          <div class="kpi-sub" id="kpi-cache-sub">含 0 个会话</div>
-        </div>
-        <div class="card kpi-card">
-          <div class="kpi-label">工具调用</div>
-          <div class="kpi-val" id="kpi-tools">—</div>
-          <div class="kpi-sub" id="kpi-tools-sub">工具执行 0s</div>
-        </div>
-        <div class="card kpi-card">
-          <div class="kpi-label">活跃时长</div>
-          <div class="kpi-val" id="kpi-duration">—</div>
-          <div class="kpi-sub" id="kpi-duration-sub">模型调用 0</div>
-        </div>
+    <!-- Row 1: 6 KPIs in one full-width row -->
+    <section class="kpi-grid">
+      <div class="card kpi-card">
+        <div class="kpi-label">全部会话</div>
+        <div class="kpi-val" id="kpi-sessions">—</div>
+        <div class="kpi-sub" id="kpi-sessions-sub">其中已归档 0 个</div>
       </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Token 消耗</div>
+        <div class="kpi-val" id="kpi-tokens">—</div>
+        <div class="kpi-sub" id="kpi-tokens-sub">轮次 0</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">预估费用</div>
+        <div class="kpi-val" id="kpi-cost">—</div>
+        <div class="kpi-sub" id="kpi-cost-sub">已计价 0/0 个会话</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">缓存命中</div>
+        <div class="kpi-val" id="kpi-cache">—</div>
+        <div class="kpi-sub" id="kpi-cache-sub">含 0 个会话</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">工具调用</div>
+        <div class="kpi-val" id="kpi-tools">—</div>
+        <div class="kpi-sub" id="kpi-tools-sub">工具执行 0s</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">活跃时长</div>
+        <div class="kpi-val" id="kpi-duration">—</div>
+        <div class="kpi-sub" id="kpi-duration-sub">模型调用 0</div>
+      </div>
+    </section>
 
+    <!-- Row 2: Daily Dual Chart + Activity Heatmap -->
+    <section class="chart-heatmap-grid">
       <div class="card chart-card">
         <div class="card-hdr">
           <span class="card-title-txt" id="daily-chart-title">📊 近 7 天用量</span>
@@ -102,55 +103,8 @@
           <span class="leg-item"><i class="leg-dot" style="background:#10b981"></i>费用（仅含支持计价映射的模型）</span>
         </div>
       </div>
-    </section>
 
-    <!-- Row 2: Token Breakdown + Timing Breakdown -->
-    <section class="donut-grid">
-      <div class="card">
-        <div class="card-hdr">
-          <span class="card-title-txt">🪙 Token 统计</span>
-        </div>
-        <div class="donut-body">
-          <div class="donut-svg-wrap" id="token-donut"></div>
-          <div class="breakdown-cols" id="token-legend"></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-hdr">
-          <span class="card-title-txt">⏱ 耗时统计</span>
-          <span class="muted-note" id="timing-speed-badge">输出速度 —</span>
-        </div>
-        <div class="donut-body">
-          <div class="donut-svg-wrap" id="timing-donut"></div>
-          <div class="breakdown-cols" id="timing-legend"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Row 3: Per-Model Consumption (preserved) + Account Quota -->
-    <section class="model-quota-grid">
-      <div class="card">
-        <div class="card-hdr">
-          <span class="card-title-txt">🤖 按模型消耗统计</span>
-          <span class="muted-note" id="model-usage-summary">0 个模型</span>
-        </div>
-        <div class="seg-bar" id="model-usage-bar"></div>
-        <div class="model-list" id="model-usage-list"></div>
-      </div>
-
-      <div class="card" id="quota-card">
-        <div class="card-hdr">
-          <span class="card-title-txt">⚡ 账号额度余量 (5h / 周)</span>
-          <span class="muted-note" id="quota-active-grp"></span>
-        </div>
-        <div class="quota-list" id="quota-list"></div>
-      </div>
-    </section>
-
-    <!-- Row 4: 4-col Insights (Activity Heatmap, Skill Loads, Tool Calls, Commands) -->
-    <section class="insights-4-grid">
-      <div class="card">
+      <div class="card heatmap-card">
         <div class="card-hdr">
           <span class="card-title-txt">🕒 活跃度</span>
           <div class="mini-seg">
@@ -173,7 +127,45 @@
           </div>
         </div>
       </div>
+    </section>
 
+    <!-- Row 3: Token Breakdown + Timing Breakdown + Per-Model Consumption -->
+    <section class="stats-3-grid">
+      <div class="card donut-card">
+        <div class="card-hdr">
+          <span class="card-title-txt">🪙 Token 统计</span>
+        </div>
+        <div class="donut-body">
+          <div class="donut-svg-wrap" id="token-donut"></div>
+          <div class="breakdown-cols" id="token-legend"></div>
+        </div>
+      </div>
+
+      <div class="card donut-card">
+        <div class="card-hdr">
+          <span class="card-title-txt">⏱ 耗时统计</span>
+          <span class="muted-note" id="timing-speed-badge">输出速度 —</span>
+        </div>
+        <div class="donut-body">
+          <div class="donut-svg-wrap" id="timing-donut"></div>
+          <div class="breakdown-cols" id="timing-legend"></div>
+        </div>
+      </div>
+
+      <div class="card donut-card">
+        <div class="card-hdr">
+          <span class="card-title-txt">🤖 按模型消耗统计</span>
+          <span class="muted-note" id="model-usage-summary">0 个模型</span>
+        </div>
+        <div class="donut-body">
+          <div class="donut-svg-wrap" id="model-donut"></div>
+          <div class="model-legend-scroll" id="model-usage-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Row 4: 3-col Insights (Skill Loads, Tool Calls, Commands) -->
+    <section class="insights-3-grid">
       <div class="card">
         <div class="card-hdr">
           <span class="card-title-txt">📚 技能加载</span>
@@ -205,7 +197,7 @@
         <div class="sessions-toolbar-left">
           <span class="card-title-txt">💬 会话</span>
           <span class="count-pill" id="sessions-count">0</span>
-          <input class="search-input" id="session-search" type="search" placeholder="搜索标题 / 目录 / 最后消息…" />
+          <input class="search-input" id="session-search" type="search" placeholder="搜索标题 / 内容关键字 / 目录…" />
         </div>
         <div class="sessions-toolbar-right">
           <select class="s-select" id="archive-filter" aria-label="归档筛选">
@@ -218,6 +210,7 @@
             <button class="seg-tab" data-sort="tokens" type="button">Token 总用量</button>
             <button class="seg-tab" data-sort="context" type="button">当前上下文</button>
           </div>
+          <button class="pill-btn refresh-btn" id="btn-sessions-refresh" type="button" title="强制刷新会话与最新数据"><span class="refresh-ico" aria-hidden="true">↻</span><span class="refresh-lbl">刷新</span></button>
         </div>
       </div>
 
@@ -237,7 +230,10 @@
             <div class="conn-meta" id="detail-subtitle">—</div>
           </div>
         </div>
-        <button class="icon-btn" id="btn-close-detail" type="button" title="关闭">×</button>
+        <div class="modal-hdr-actions">
+          <button class="detail-back-btn" id="btn-back-parent" type="button" hidden>← 返回主会话</button>
+          <button class="icon-btn" id="btn-close-detail" type="button" title="关闭">×</button>
+        </div>
       </div>
       <div class="modal-body" id="detail-body">
         <div class="notice" id="detail-notice" hidden></div>
@@ -286,6 +282,14 @@
         <div class="card" id="detail-models-card" hidden>
           <div class="card-hdr"><span>本对话模型消耗</span></div>
           <div class="model-list" id="detail-models-list"></div>
+        </div>
+
+        <div class="card" id="detail-subagents-card" hidden>
+          <div class="card-hdr">
+            <span>包含的子代理 / Swarm 会话</span>
+            <span class="muted-note" id="detail-subagents-meta"></span>
+          </div>
+          <div class="subagent-list" id="detail-subagents-list"></div>
         </div>
 
         <div class="card" id="detail-recent-card" hidden>

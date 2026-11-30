@@ -226,6 +226,7 @@
 
     const modelTrigger = findComposerModelTrigger();
     if (modelTrigger && modelTrigger.parentElement) {
+      host.hidden = false;
       syncHostFont(modelTrigger);
       const slot = findComposerHorizontalSlot(modelTrigger);
       const parent = slot.parent;
@@ -250,6 +251,20 @@
       return;
     }
 
+    if (!extractRouteUuid()) {
+      state.mountMode = 'hidden';
+      state.open = false;
+      const panelEl = el('panel');
+      if (panelEl) panelEl.hidden = true;
+      host.hidden = true;
+      host.style.display = 'none';
+      if (!host.parentElement && document.body) {
+        document.body.appendChild(host);
+      }
+      return;
+    }
+
+    host.hidden = false;
     wrap?.classList.remove('in-composer');
     host.style.display = '';
     host.style.alignItems = '';
@@ -1114,6 +1129,7 @@
 
   const onRouteChange = () => {
     nextPollAt = 0;
+    mountHost();
     void refresh(false);
   };
   window.addEventListener('popstate', onRouteChange);

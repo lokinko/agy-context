@@ -100,6 +100,48 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function highlightText(text, terms) {
+  const src = String(text ?? '');
+  if (!Array.isArray(terms) || !terms.length || !src) return escapeHtml(src);
+  const escapedTerms = Array.from(new Set(terms.map(t => String(t || '').trim()).filter(Boolean)))
+    .sort((a, b) => b.length - a.length)
+    .map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (!escapedTerms.length) return escapeHtml(src);
+  const re = new RegExp(`(${escapedTerms.join('|')})`, 'gi');
+  let out = '';
+  let lastIdx = 0;
+  let match;
+  while ((match = re.exec(src)) !== null) {
+    if (match.index > lastIdx) {
+      out += escapeHtml(src.slice(lastIdx, match.index));
+    }
+    out += `<mark class="sc-match-hl">${escapeHtml(match[0])}</mark>`;
+    lastIdx = re.lastIndex;
+    if (match[0].length === 0) re.lastIndex++;
+  }
+  if (lastIdx < src.length) {
+    out += escapeHtml(src.slice(lastIdx));
+  }
+  return out;
+}
+
+function findSearchSnippet(searchText, terms, maxLen = 76) {
+  const clean = String(searchText || '').replace(/\s+/g, ' ').trim();
+  if (!clean || !Array.isArray(terms) || !terms.length) return '';
+  const lower = clean.toLowerCase();
+  let bestIdx = -1;
+  for (const t of terms) {
+    const idx = lower.indexOf(t);
+    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+      bestIdx = idx;
+    }
+  }
+  if (bestIdx === -1) return '';
+  const start = Math.max(0, bestIdx - 22);
+  const end = Math.min(clean.length, start + maxLen);
+  return `${start > 0 ? '…' : ''}${clean.slice(start, end)}${end < clean.length ? '…' : ''}`;
+}
+
 function renderDailyDualChart(series, settings) {
   const wrap = el('daily-chart-wrap');
   const titleEl = el('daily-chart-title');
@@ -147,7 +189,9 @@ function renderDailyDualChart(series, settings) {
   }
 
   const step = plotW / rows.length;
-  const barW = Math.min(18, Math.max(6, step * 0.24));
+  const barW = Math.min(18, Math.max(3, step * 0.28));
+  const showBarLabels = rows.length <= 10;
+  const labelStride = rows.length <= 10 ? 1 : Math.ceil(rows.length / 7);
   const bars = [];
 
   rows.forEach((r, idx) => {
@@ -155,23 +199,41 @@ function renderDailyDualChart(series, settings) {
     const tokH = r.totalTokens > 0 ? Math.max(3, (r.totalTokens / maxTok) * plotH) : 0;
     const costDisp = Number(r.costUsd || 0) * rate;
     const costH = costDisp > 0 ? Math.max(3, (costDisp / maxCostDisp) * plotH) : 0;
+    const dateTitle = `${r.date}: ${core.formatTokens(r.totalTokens)} (${r.callCount || 0}次) · ${formatCurrency(r.costUsd, settings)}`;
+    const groupOpen = `<g class="chart-day-grp" data-date="${escapeHtml(r.date || '')}" style="cursor:pointer">`;
+    const hitRect = `<rect x="${(padL + step * idx).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent"><title>${escapeHtml(dateTitle)}</title></rect>`;
 
+    const items = [groupOpen, hitRect];
     if (tokH > 0) {
-      const x1 = cx - barW - 1;
+      const x1 = cx - barW - 0.5;
       const y1 = padT + plotH - tokH;
-      bars.push(`<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${barW.toFixed(1)}" height="${tokH.toFixed(1)}" rx="2" fill="#3b82f6"><title>${r.date}: ${core.formatTokens(r.totalTokens)} (${r.callCount || 0}次)</title></rect>`);
-      bars.push(`<text x="${(x1 + barW / 2).toFixed(1)}" y="${(y1 - 3).toFixed(1)}" text-anchor="middle" fill="var(--fg)" font-size="8.5">${escapeHtml(core.formatTokens(r.totalTokens))}</text>`);
+      items.push(`<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${barW.toFixed(1)}" height="${tokH.toFixed(1)}" rx="2" fill="#3b82f6"><title>${r.date}: ${core.formatTokens(r.totalTokens)} (${r.callCount || 0}次)</title></rect>`);
+      if (showBarLabels) {
+        items.push(`<text x="${(x1 + barW / 2).toFixed(1)}" y="${(y1 - 3).toFixed(1)}" text-anchor="middle" fill="var(--fg)" font-size="8.5">${escapeHtml(core.formatTokens(r.totalTokens))}</text>`);
+      }
     }
     if (costH > 0) {
-      const x2 = cx + 1;
+      const x2 = cx + 0.5;
       const y2 = padT + plotH - costH;
-      bars.push(`<rect x="${x2.toFixed(1)}" y="${y2.toFixed(1)}" width="${barW.toFixed(1)}" height="${costH.toFixed(1)}" rx="2" fill="#10b981"><title>${r.date}: ${formatCurrency(r.costUsd, settings)}</title></rect>`);
+      items.push(`<rect x="${x2.toFixed(1)}" y="${y2.toFixed(1)}" width="${barW.toFixed(1)}" height="${costH.toFixed(1)}" rx="2" fill="#10b981"><title>${r.date}: ${formatCurrency(r.costUsd, settings)}</title></rect>`);
     }
 
-    bars.push(`<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="9">${escapeHtml(String(r.date || '').slice(5))}</text>`);
+    if (idx === 0 || idx === rows.length - 1 || idx % labelStride === 0) {
+      items.push(`<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="9">${escapeHtml(String(r.date || '').slice(5))}</text>`);
+    }
+    items.push('</g>');
+    bars.push(items.join(''));
   });
 
   wrap.innerHTML = `<svg class="dual-chart-svg" viewBox="0 0 ${W} ${H}">${gridLines.join('')}${bars.join('')}</svg>`;
+  wrap.querySelectorAll('.chart-day-grp[data-date]').forEach(grp => {
+    grp.addEventListener('click', () => {
+      const dk = grp.getAttribute('data-date');
+      if (!dk) return;
+      state.dateFilter = state.dateFilter === dk ? null : dk;
+      refreshSnapshot(false);
+    });
+  });
 }
 
 function renderDonuts(ov, settings) {
@@ -231,22 +293,19 @@ function renderDonuts(ov, settings) {
 }
 
 function renderModelUsage(models, settings) {
-  const barEl = el('model-usage-bar');
+  const donutEl = el('model-donut');
   const listEl = el('model-usage-list');
   const summaryEl = el('model-usage-summary');
   const list = Array.isArray(models) ? models : [];
   if (summaryEl) summaryEl.textContent = `${list.length} 个模型`;
 
-  if (barEl) {
-    barEl.innerHTML = '';
-    list.forEach((m, idx) => {
-      const seg = document.createElement('div');
-      seg.className = 'seg';
-      seg.style.width = `${m.sharePct || 0}%`;
-      seg.style.background = MODEL_COLORS[idx % MODEL_COLORS.length];
-      seg.title = `${m.model}: ${core.formatTokens(m.totalTokens)} (${m.sharePct}%)`;
-      barEl.appendChild(seg);
-    });
+  const totalModelTokens = list.reduce((sum, m) => sum + Number(m?.totalTokens || 0), 0);
+  if (donutEl) {
+    const donutItems = list.map((m, idx) => ({
+      totalTokens: Number(m?.totalTokens || 0),
+      color: MODEL_COLORS[idx % MODEL_COLORS.length]
+    }));
+    donutEl.innerHTML = buildDonutSvg(donutItems, 'totalTokens', core.formatTokens(totalModelTokens), '总消耗');
   }
 
   if (!listEl) return;
@@ -255,135 +314,28 @@ function renderModelUsage(models, settings) {
     return;
   }
 
-  listEl.innerHTML = '';
-  list.forEach((m, idx) => {
+  listEl.innerHTML = list.map((m, idx) => {
     const color = MODEL_COLORS[idx % MODEL_COLORS.length];
-    const row = document.createElement('div');
-    row.className = 'model-row';
-
-    const top = document.createElement('div');
-    top.className = 'model-row-top';
-
-    const nameWrap = document.createElement('span');
-    nameWrap.className = 'model-name-lbl';
-    const dot = document.createElement('i');
-    dot.className = 'model-dot';
-    dot.style.background = color;
-    const nameTxt = document.createElement('span');
-    nameTxt.textContent = m.model;
-    nameWrap.appendChild(dot);
-    nameWrap.appendChild(nameTxt);
-    if (m.isExternal) {
-      const badge = document.createElement('span');
-      badge.className = 'model-ext-badge';
-      badge.textContent = 'API';
-      nameWrap.appendChild(badge);
-    }
-
-    const val = document.createElement('span');
-    val.className = 'model-val';
     const costPart = m.priced ? ` · ${formatCurrency(m.costUsd, settings)}` : '';
-    val.textContent = `${core.formatTokens(m.totalTokens)} (${m.sharePct}%)${costPart}`;
-
-    top.appendChild(nameWrap);
-    top.appendChild(val);
-    row.appendChild(top);
-
-    const sub = document.createElement('div');
-    sub.className = 'model-row-sub';
     const hitStr = m.cacheReadPct != null ? `${m.cacheReadPct.toFixed(0)}%` : '—';
-    sub.textContent = `${m.callCount} 次 · 输入 ${core.formatTokens(m.totalInput)} / 缓存 ${core.formatTokens(m.cacheRead || 0)} / 输出 ${core.formatTokens(m.totalOutput)} · 命中 ${hitStr}`;
-    row.appendChild(sub);
-
-    listEl.appendChild(row);
-  });
-}
-
-function quotaToneClass(pct) {
-  if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) return '';
-  const v = Number(pct);
-  if (v < 10) return 'crit';
-  if (v < 25) return 'warn';
-  return '';
-}
-
-function renderQuotaCard(quota, modelHint) {
-  const listEl = el('quota-list');
-  const activeGrpEl = el('quota-active-grp');
-  if (!listEl) return;
-
-  const groups = Array.isArray(quota?.groups) ? quota.groups : [];
-  if (!groups.length) {
-    listEl.innerHTML = '<div class="empty-state">暂未获取到账号额度信息</div>';
-    if (activeGrpEl) activeGrpEl.textContent = '';
-    return;
-  }
-
-  const activeGrp = core.pickQuotaGroupForModel(quota, modelHint || '');
-  if (activeGrpEl) {
-    activeGrpEl.textContent = activeGrp ? `主力: ${activeGrp.shortName || activeGrp.displayName}` : '';
-  }
-
-  listEl.innerHTML = '';
-  for (const grp of groups) {
-    const wrap = document.createElement('div');
-    wrap.className = 'quota-grp';
-
-    const hdr = document.createElement('div');
-    hdr.className = 'quota-grp-hdr';
-    const title = document.createElement('span');
-    title.textContent = grp.shortName || grp.displayName || 'Quota';
-    const badge = document.createElement('span');
-    badge.className = 'muted-note';
-    badge.textContent = activeGrp && grp.key === activeGrp.key ? '当前使用' : '';
-    hdr.appendChild(title);
-    hdr.appendChild(badge);
-    wrap.appendChild(hdr);
-
-    const bars = document.createElement('div');
-    bars.className = 'quota-bars';
-
-    for (const slot of [
-      { label: '5 小时额度', data: grp.fiveHour },
-      { label: '每周额度', data: grp.weekly }
-    ]) {
-      const item = document.createElement('div');
-      item.className = 'quota-item';
-      const pct = slot.data?.remainingPct;
-      const pctClamped = pct != null && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
-      const tone = quotaToneClass(pct);
-
-      const top = document.createElement('div');
-      top.className = 'quota-item-top';
-      const k = document.createElement('span');
-      k.className = 'k';
-      k.textContent = slot.label;
-      const v = document.createElement('span');
-      v.className = `v ${tone ? 'q-' + tone : ''}`;
-      v.textContent = pct != null ? `${Math.round(pct)}%` : '—';
-      top.appendChild(k);
-      top.appendChild(v);
-
-      const bar = document.createElement('div');
-      bar.className = 'quota-bar';
-      const fill = document.createElement('div');
-      fill.className = `quota-fill ${tone}`;
-      fill.style.width = `${pctClamped}%`;
-      bar.appendChild(fill);
-
-      const rst = document.createElement('div');
-      rst.className = 'quota-reset';
-      rst.textContent = slot.data?.resetInSec != null ? `${core.formatCountdownSec(slot.data.resetInSec)} 后重置` : '—';
-
-      item.appendChild(top);
-      item.appendChild(bar);
-      item.appendChild(rst);
-      bars.appendChild(item);
-    }
-
-    wrap.appendChild(bars);
-    listEl.appendChild(wrap);
-  }
+    const pctNum = Number(m.sharePct || 0);
+    const pctStr = Number(m.totalTokens || 0) > 0 && pctNum < 0.1 ? '&lt;0.1%' : `${pctNum}%`;
+    const subText = `${core.formatTokens(m.totalTokens)}${costPart} · ${m.callCount} 次 · 命中 ${hitStr}`;
+    const fullTitle = `${m.model}: ${core.formatTokens(m.totalTokens)} (${pctNum}%)${costPart} · ${m.callCount} 次 · 输入 ${core.formatTokens(m.totalInput)} / 缓存 ${core.formatTokens(m.cacheRead || 0)} / 输出 ${core.formatTokens(m.totalOutput)} · 命中 ${hitStr}`;
+    const extBadge = m.isExternal ? '<span class="model-ext-badge">API</span>' : '';
+    return `
+      <div class="bd-item" title="${escapeHtml(fullTitle)}">
+        <div class="bd-left">
+          <span class="bd-swatch" style="background:${color}"></span>
+          <div>
+            <div class="bd-name model-bd-name">${escapeHtml(m.model)}${extBadge}</div>
+            <div class="bd-sub">${escapeHtml(subText)}</div>
+          </div>
+        </div>
+        <span class="bd-pct">${pctStr}</span>
+      </div>
+    `;
+  }).join('');
 }
 
 function renderHeatmap(cells) {
@@ -493,13 +445,15 @@ function renderSessionsBrowser(ov, settings) {
   }
 
   const q = state.searchQuery.trim().toLowerCase();
+  const terms = q ? q.split(/\s+/).filter(Boolean) : [];
   let filtered = allConvs.filter(c => {
     if (state.archiveFilter === 'active' && c.archived) return false;
     if (state.archiveFilter === 'archived' && !c.archived) return false;
     if (state.projectFilter !== 'all' && c.projectName !== state.projectFilter) return false;
-    if (q) {
-      const hay = `${c.title || ''} ${c.projectName || ''} ${c.lastMessage || ''}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+    if (terms.length) {
+      const subNames = Array.isArray(c.subagents) ? c.subagents.map(s => s.title).join(' ') : '';
+      const hay = `${c.title || ''} ${subNames} ${c.parentTitle || ''} ${c.projectName || ''} ${c.lastMessage || ''} ${c.searchText || ''} ${c.id || ''}`.toLowerCase();
+      if (!terms.every(t => hay.includes(t))) return false;
     }
     return true;
   });
@@ -534,12 +488,36 @@ function renderSessionsBrowser(ov, settings) {
     const card = document.createElement('button');
     card.type = 'button';
     card.className = 'session-card';
+    let subBadge = '';
+    if (c.subagentCount > 0) {
+      subBadge = `<span class="sc-sub-badge" title="已合并 ${c.subagentCount} 个 Swarm / 子代理会话（合计 ${escapeHtml(core.formatTokens(c.subagentTokens || 0))}）">含 ${c.subagentCount} 个子代理</span>`;
+    } else if (c.isSubagent) {
+      subBadge = `<span class="sc-sub-badge" title="${escapeHtml(c.parentTitle ? `所属会话: ${c.parentTitle}` : '子代理会话')}">子代理</span>`;
+    }
+    const archBadge = c.archived ? '<span class="sc-arch-badge">已归档</span>' : '';
+    const titleHtml = terms.length ? highlightText(c.title, terms) : escapeHtml(c.title);
+    let previewHtml = c.lastMessage ? `最后消息 ${escapeHtml(c.lastMessage)}` : '暂无消息预览';
+    if (terms.length) {
+      const lastLower = String(c.lastMessage || '').toLowerCase();
+      if (c.lastMessage && terms.some(t => lastLower.includes(t))) {
+        previewHtml = `最后消息 ${highlightText(c.lastMessage, terms)}`;
+      } else {
+        const snippet = findSearchSnippet(c.searchText, terms);
+        if (snippet) {
+          previewHtml = `匹配内容 ${highlightText(snippet, terms)}`;
+        }
+      }
+    }
     card.innerHTML = `
       <div class="sc-top">
-        <span class="sc-title" title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</span>
+        <span class="sc-title" title="${escapeHtml(c.title)}">${titleHtml}</span>
         <span class="sc-time">${escapeHtml(formatRelativeTime(c.lastModifiedTime))}<br/>${escapeHtml(c.dateKey || '')}</span>
       </div>
-      <span class="sc-proj">${escapeHtml(c.projectName || '默认项目')}</span>
+      <div class="sc-meta-row">
+        <span class="sc-proj">${escapeHtml(c.projectName || '默认项目')}</span>
+        ${archBadge}
+        ${subBadge}
+      </div>
       <div class="sc-mid">
         <div class="sc-ring-wrap">
           <svg viewBox="0 0 56 56" width="56" height="56">
@@ -557,20 +535,58 @@ function renderSessionsBrowser(ov, settings) {
           <div class="sc-stat-row"><span class="k">总预估费用</span><span class="v">${escapeHtml(c.priced ? formatCurrency(c.costUsd, settings) : '—')}</span></div>
         </div>
       </div>
-      <div class="sc-last-msg">${escapeHtml(c.lastMessage ? `最后消息 ${c.lastMessage}` : '暂无消息预览')}</div>
+      <div class="sc-last-msg">${previewHtml}</div>
     `;
-    card.addEventListener('click', () => openSessionDetail(c.id, c.title));
+    card.addEventListener('click', () => openSessionDetail(c.id, c.title, c));
     gridEl.appendChild(card);
   }
 }
 
-async function openSessionDetail(conversationId, titleHint) {
+async function openSessionDetail(conversationId, titleHint, convSummary = null, parentContext = null) {
   const modal = el('detail-modal');
   if (!modal) return;
   modal.hidden = false;
   el('detail-title').textContent = titleHint || conversationId.slice(0, 8);
   el('detail-subtitle').textContent = '加载中…';
   el('detail-notice').hidden = true;
+
+  const backBtn = el('btn-back-parent');
+  if (backBtn) {
+    backBtn.hidden = !parentContext;
+    backBtn.onclick = parentContext
+      ? () => openSessionDetail(parentContext.id, parentContext.title, parentContext, null)
+      : null;
+  }
+
+  const subCard = el('detail-subagents-card');
+  const subList = el('detail-subagents-list');
+  const subMeta = el('detail-subagents-meta');
+  const subs = !parentContext && Array.isArray(convSummary?.subagents) ? convSummary.subagents : [];
+  if (subCard && subList) {
+    subCard.hidden = subs.length === 0;
+    if (subs.length > 0) {
+      const settings = state.payload?.settings || {};
+      if (subMeta) {
+        const subCostStr = convSummary.subagentCostUsd != null ? ` · ${formatCurrency(convSummary.subagentCostUsd, settings)}` : '';
+        subMeta.textContent = `${subs.length} 个 · ${core.formatTokens(convSummary.subagentTokens || 0)}${subCostStr}`;
+      }
+      subList.innerHTML = '';
+      for (const ch of subs) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'subagent-row';
+        const costPart = ch.priced ? ` · ${escapeHtml(formatCurrency(ch.costUsd, settings))}` : '';
+        row.innerHTML = `
+          <span class="subagent-row-name" title="${escapeHtml(ch.title)}">${escapeHtml(ch.title)}</span>
+          <span class="subagent-row-val">${ch.steps || 0} 步 · ${escapeHtml(core.formatTokens(ch.totalTokens || 0))}${costPart}</span>
+        `;
+        row.addEventListener('click', () => openSessionDetail(ch.id, ch.title, null, convSummary));
+        subList.appendChild(row);
+      }
+    } else {
+      subList.innerHTML = '';
+    }
+  }
 
   try {
     const res = await app.callServerTool({
@@ -711,6 +727,10 @@ function render() {
     notice.textContent = p.errors[0];
     notice.className = 'notice';
     notice.hidden = false;
+  } else if (p?.syncStatus?.pending > 0) {
+    notice.textContent = `正在同步本地历史会话 (${p.syncStatus.loaded}/${p.syncStatus.total})，自动补全中…`;
+    notice.className = 'notice';
+    notice.hidden = false;
   } else {
     notice.hidden = true;
   }
@@ -744,18 +764,30 @@ function render() {
   renderDailyDualChart(ov?.dailySeries, settings);
   renderDonuts(ov, settings);
   renderModelUsage(ov?.modelUsage, settings);
-  renderQuotaCard(p?.quota, ov?.modelUsage?.[0]?.model || '');
   renderHeatmap(ov?.activityHeatmap);
   renderRankList(el('skills-list'), el('skills-meta'), ov?.skills, '次加载', '暂未检测到技能加载');
   renderRankList(el('tools-list'), el('tools-meta'), ov?.tools, '次调用', '暂无工具调用记录');
   renderRankList(el('commands-list'), el('commands-meta'), ov?.commands, '次执行', '暂无命令执行记录');
   renderSessionsBrowser(ov, settings);
+  syncRefreshButtons();
+}
+
+function syncRefreshButtons() {
+  for (const id of ['btn-refresh', 'btn-sessions-refresh']) {
+    const btn = el(id);
+    if (!btn) continue;
+    btn.classList.toggle('is-loading', Boolean(state.loading));
+    btn.disabled = Boolean(state.loading);
+    const lbl = btn.querySelector('.refresh-lbl');
+    if (lbl) lbl.textContent = state.loading ? '刷新中…' : '刷新';
+  }
 }
 
 async function refreshSnapshot(force = false) {
   if (state.inFlight) return;
   state.inFlight = true;
   state.loading = true;
+  syncRefreshButtons();
   try {
     const args = { range: state.range, force: Boolean(force) };
     if (state.dateFilter) args.dateFilter = state.dateFilter;
@@ -773,6 +805,13 @@ async function refreshSnapshot(force = false) {
     state.inFlight = false;
     state.loading = false;
     render();
+    if (state.payload?.syncStatus?.pending > 0) {
+      setTimeout(() => {
+        if (!state.inFlight && state.payload?.syncStatus?.pending > 0) {
+          refreshSnapshot(false);
+        }
+      }, 450);
+    }
   }
 }
 
@@ -800,6 +839,7 @@ function bindEvents() {
   });
 
   el('btn-refresh').addEventListener('click', () => refreshSnapshot(true));
+  el('btn-sessions-refresh')?.addEventListener('click', () => refreshSnapshot(true));
   el('btn-clear-date').addEventListener('click', () => {
     state.dateFilter = null;
     refreshSnapshot(false);
@@ -890,6 +930,13 @@ app.ontoolresult = result => {
   }
   state.loading = false;
   render();
+  if (state.payload?.syncStatus?.pending > 0 && !state.inFlight) {
+    setTimeout(() => {
+      if (!state.inFlight && state.payload?.syncStatus?.pending > 0) {
+        refreshSnapshot(false);
+      }
+    }, 450);
+  }
 };
 
 app.ontoolcancelled = () => {
