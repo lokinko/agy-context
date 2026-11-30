@@ -46,6 +46,12 @@
         <button class="mini-btn" id="btn-save-currency" type="button">应用</button>
       </div>
       <div class="settings-group">
+        <label class="s-label" for="remote-hosts-input">SSH Remote 主机</label>
+        <input class="s-input wide" id="remote-hosts-input" type="text" placeholder="~/.ssh/config 别名，逗号分隔" />
+        <button class="mini-btn" id="btn-save-remotes" type="button">同步远端</button>
+        <div class="ssh-host-chips" id="ssh-host-chips"></div>
+      </div>
+      <div class="settings-group">
         <label class="s-check">
           <input type="checkbox" id="opt-auto-refresh" checked />
           <span>自动刷新 (10s)</span>
@@ -197,9 +203,15 @@
         <div class="sessions-toolbar-left">
           <span class="card-title-txt">💬 会话</span>
           <span class="count-pill" id="sessions-count">0</span>
+          <button class="remote-summary-pill" id="sessions-remote-pill" type="button" hidden></button>
           <input class="search-input" id="session-search" type="search" placeholder="搜索标题 / 内容关键字 / 目录…" />
         </div>
         <div class="sessions-toolbar-right">
+          <div class="seg-tabs small" role="group" aria-label="来源筛选">
+            <button class="seg-tab active" data-source="all" type="button">全部</button>
+            <button class="seg-tab" data-source="local" type="button">本机</button>
+            <button class="seg-tab" data-source="remote" type="button">Remote</button>
+          </div>
           <select class="s-select" id="archive-filter" aria-label="归档筛选">
             <option value="all">全部会话 (显示已归档)</option>
             <option value="active">仅活跃会话</option>

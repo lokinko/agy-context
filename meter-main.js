@@ -85,6 +85,9 @@ function buildCollectorOptions(event, extraOptions = {}, deps = {}) {
     : resolveHostRemoteBackend(sender);
   const defaultSession = deps.defaultSession !== undefined ? deps.defaultSession : (electronSession?.defaultSession || null);
   const isRemote = Boolean(remoteBackend || (senderSession && defaultSession && senderSession !== defaultSession));
+  const remoteHost = isRemote
+    ? String(remoteBackend?.label || remoteBackend?.hostId || (typeof sender?.id === 'number' ? `remote-wc:${sender.id}` : 'SSH Remote')).trim()
+    : null;
   const originScopeKey = isRemote
     ? (remoteBackend?.hostId ? `ssh:${remoteBackend.hostId}` : (typeof sender?.id === 'number' ? `remote-wc:${sender.id}` : 'remote'))
     : '';
@@ -92,6 +95,7 @@ function buildCollectorOptions(event, extraOptions = {}, deps = {}) {
   const opts = { ...extraOptions };
   if (isRemote) {
     opts.isRemote = true;
+    opts.remoteHost = remoteHost || 'SSH Remote';
     opts.originScopeKey = originScopeKey;
     if (senderSession && typeof senderSession.fetch === 'function') {
       opts.sessionFetch = (url, init) => senderSession.fetch(url, init);
@@ -108,7 +112,7 @@ function buildCollectorOptions(event, extraOptions = {}, deps = {}) {
       }
     };
   }
-  return { opts, isRemote, remoteHost: remoteBackend?.label || null };
+  return { opts, isRemote, remoteHost: remoteHost || null };
 }
 
 function getMeterSource() {

@@ -7,7 +7,9 @@ const path = require('path');
 const http = require('node:http');
 const { spawn, execFileSync } = require('node:child_process');
 
-const { resolveLsConnection, normalizeLsAddress, fetchInsightsOverview, discoverDiskConversations } = require('../mcp-app/src/ls-client');
+const { resolveLsConnection, normalizeLsAddress, fetchInsightsOverview, fetchConversationDetail, discoverDiskConversations } = require('../mcp-app/src/ls-client');
+const { sanitizeRemoteSshHosts, listSshConfigHosts } = require('../mcp-app/src/remote-ssh');
+const { recordCallsToLedger, loadLedger } = require('../meter-collector');
 const { installPlugin } = require('../mcp-app/install-plugin');
 const { lookupModelPricing, estimateCallCostUsd, formatCurrency } = require('../mcp-app/src/pricing');
 const {
@@ -1036,5 +1038,212 @@ describe('MCP App plugin (context-viewer)', () => {
     assert.equal(ov.conversations.length, 1);
     assert.ok(ov.conversations[0].searchText.includes('SSH 远端账本去重问题'));
     assert.ok(ov.conversations[0].searchText.includes('sessionFetch 超时重试'));
+  });
+
+  it('merges unified ledger bi-directionally, syncs SSH remote hosts via tunnel, falls back to cache offline, and resolves remote details', async () => {
+    const sshCfgPath = path.join(tmpDir, 'ssh_config');
+    fs.writeFileSync(sshCfgPath, [
+      '# sample ssh config',
+      'Host *',
+      '  ServerAliveInterval 60',
+      'Host gpu-box -badflag',
+      '  HostName 10.0.0.8',
+      'Host pai-dev staging-box',
+      '  User demo'
+    ].join('\n'), 'utf8');
+
+    assert.deepEqual(listSshConfigHosts({ sshConfigPath: sshCfgPath }), ['gpu-box', 'pai-dev', 'staging-box']);
+    assert.deepEqual(sanitizeRemoteSshHosts('gpu-box, -evil, gpu-box, pai-dev;bad host'), ['gpu-box', 'pai-dev', 'bad', 'host']);
+
+    // Create a mock remote LS HTTP server
+    const remoteCid = '33333333-4444-5555-6666-777777777777';
+    const capsuleRemoteCid = '44444444-5555-6666-7777-888888888888';
+    const nowIso = new Date().toISOString();
+    const todayKey = nowIso.slice(0, 10);
+
+    const remoteServer = http.createServer((req, res) => {
+      if (req.headers['x-codeium-csrf-token'] !== 'remote-tok-999') {
+        res.writeHead(401);
+        res.end('unauthorized');
+        return;
+      }
+      const method = req.url.split('/').pop();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (method === 'GetAllCascadeTrajectories') {
+        res.end(JSON.stringify({
+          trajectorySummaries: {
+            [remoteCid]: {
+              summary: 'Direct SSH Training Run',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 2,
+              lastModifiedTime: nowIso,
+              createdTime: nowIso,
+              workspaces: [{ workspaceFolderAbsoluteUri: 'file:///home/demo/gpu-trainer' }]
+            }
+          }
+        }));
+      } else if (method === 'GetCascadeTrajectory') {
+        res.end(JSON.stringify({
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          lastModifiedTime: nowIso,
+          numTotalSteps: 2,
+          numTotalGeneratorMetadata: 1,
+          trajectory: {
+            steps: [
+              { userInput: { userResponse: 'launch distributed job' }, metadata: { createdAt: nowIso } },
+              { plannerResponse: { response: 'remote training started' }, metadata: { createdAt: nowIso } }
+            ],
+            generatorMetadata: [
+              {
+                invocationId: 'rem-inv-1',
+                stepIndices: [1],
+                createdAt: nowIso,
+                chatModel: {
+                  modelDisplayName: 'Gemini 4 Hydrogen (High)',
+                  timeToFirstToken: '0.4s',
+                  streamingDuration: '1.5s',
+                  usage: {
+                    inputTokens: 2000,
+                    cacheCreationInputTokens: 0,
+                    cacheReadTokens: 18000,
+                    outputTokens: 500,
+                    thinkingOutputTokens: 200,
+                    responseOutputTokens: 300
+                  },
+                  chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } }
+                }
+              }
+            ]
+          }
+        }));
+      } else {
+        res.end('{}');
+      }
+    });
+    await new Promise(r => remoteServer.listen(0, '127.0.0.1', r));
+    const remotePort = remoteServer.address().port;
+
+    try {
+      // Seed usage-ledger.json with a capsule-recorded SSH Remote session not present on local/direct-SSH
+      recordCallsToLedger(
+        [
+          {
+            callId: `${capsuleRemoteCid}#0`,
+            dateKey: todayKey,
+            inputTokens: 500,
+            cacheWriteTokens: 0,
+            cacheReadTokens: 4500,
+            outputTokens: 250,
+            thinkingTokens: 50,
+            model: 'Claude Opus 5.5'
+          }
+        ],
+        {
+          stateDir: tmpDir,
+          isRemote: true,
+          remoteHost: 'capsule-box',
+          trajectoryMeta: {
+            [capsuleRemoteCid]: {
+              stepCount: 4,
+              updatedAt: nowIso,
+              title: 'Capsule SSH Session',
+              projectName: 'remote-web',
+              isRemote: true,
+              remoteHost: 'capsule-box'
+            }
+          }
+        }
+      );
+
+      let tunnelClosed = false;
+      const { payload } = await fetchInsightsOverview(
+        { range: '30d', force: true },
+        {
+          stateDir: tmpDir,
+          env: {
+            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${mockPort}`,
+            ANTIGRAVITY_CSRF_TOKEN: 'mock-csrf-123'
+          },
+          sshConfigPath: sshCfgPath,
+          remoteSshHosts: ['gpu-box'],
+          execSsh: async () => ({
+            hubs: [{ pid: 100, httpPort: remotePort, csrfToken: 'remote-tok-999' }],
+            diskConversations: []
+          }),
+          openTunnel: async () => ({
+            localPort: remotePort,
+            origin: `http://127.0.0.1:${remotePort}`,
+            close: () => { tunnelClosed = true; }
+          })
+        }
+      );
+
+      assert.equal(tunnelClosed, true);
+      assert.deepEqual(payload.availableSshHosts, ['gpu-box', 'pai-dev', 'staging-box']);
+      assert.equal(payload.overview.kpis.localSessions, 1);
+      assert.equal(payload.overview.kpis.remoteSessions, 2);
+      assert.equal(payload.overview.remoteSummary.sessions, 2);
+      assert.equal(payload.overview.remoteSummary.hosts.length, 2);
+
+      const directRec = payload.overview.conversations.find(c => c.id === remoteCid);
+      assert.equal(directRec.isRemote, true);
+      assert.equal(directRec.remoteHost, 'gpu-box');
+      assert.equal(directRec.totals?.totalTokens ?? directRec.totalTokens, 20500);
+
+      const capRec = payload.overview.conversations.find(c => c.id === capsuleRemoteCid);
+      assert.equal(capRec.isRemote, true);
+      assert.equal(capRec.remoteHost, 'capsule-box');
+      assert.equal(capRec.fromLedger, true);
+
+      // Verify Sync OUT wrote local & direct-SSH calls back into usage-ledger.json (with conversationId even when invocationId is used)
+      const { data: syncedLedger } = loadLedger({ stateDir: tmpDir });
+      assert.ok(Object.entries(syncedLedger.calls).some(([k, v]) => v?.conversationId === cascadeId || k.startsWith(cascadeId)));
+      assert.ok(Object.entries(syncedLedger.calls).some(([k, v]) => v?.conversationId === remoteCid || k.startsWith(remoteCid)));
+      assert.equal(syncedLedger.syncedTrajectories[remoteCid].isRemote, true);
+      assert.equal(syncedLedger.syncedTrajectories[remoteCid].remoteHost, 'gpu-box');
+
+      // Verify remote detail modal fallback works when local LS is unreachable/does not have remoteCid or capsuleRemoteCid
+      const closedPort = remoteServer.address().port;
+      const remoteDetail = await fetchConversationDetail(remoteCid, {
+        stateDir: tmpDir,
+        env: {
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${closedPort}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'wrong-token'
+        }
+      });
+      assert.equal(remoteDetail.payload.scan.isRemote, true);
+      assert.equal(remoteDetail.payload.scan.remoteHost, 'gpu-box');
+      assert.equal(remoteDetail.payload.scan.sessionTotals.totalTokens, 20500);
+
+      const capDetail = await fetchConversationDetail(capsuleRemoteCid, {
+        stateDir: tmpDir,
+        env: {
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${closedPort}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'wrong-token'
+        }
+      });
+      assert.equal(capDetail.payload.scan.isRemote, true);
+      assert.equal(capDetail.payload.scan.remoteHost, 'capsule-box');
+      assert.equal(capDetail.payload.scan.sessionTotals.totalTokens, 5250);
+
+      // Verify offline SSH fallback reuses cached remote records seamlessly on force refresh
+      const offlineRes = await fetchInsightsOverview(
+        { range: '30d', force: true },
+        {
+          stateDir: tmpDir,
+          env: {
+            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${mockPort}`,
+            ANTIGRAVITY_CSRF_TOKEN: 'mock-csrf-123'
+          },
+          sshConfigPath: sshCfgPath,
+          remoteSshHosts: ['gpu-box'],
+          execSsh: async () => { throw new Error('ssh host unreachable'); }
+        }
+      );
+      assert.equal(offlineRes.payload.overview.kpis.remoteSessions, 2);
+      assert.equal(offlineRes.payload.remoteSyncStatus[0].status, 'cached-fallback');
+    } finally {
+      await new Promise(r => remoteServer.close(r));
+    }
   });
 });

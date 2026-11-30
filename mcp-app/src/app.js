@@ -11,6 +11,7 @@ const state = {
   dateFilter: null,
   heatmapMode: 'tokens',
   searchQuery: '',
+  sourceFilter: 'all',
   archiveFilter: 'all',
   sortBy: 'recent',
   projectFilter: 'all',
@@ -428,6 +429,23 @@ function renderSessionsBrowser(ov, settings) {
   const projPillsEl = el('project-pills');
   const gridEl = el('sessions-grid');
   const countEl = el('sessions-count');
+  const remotePillEl = el('sessions-remote-pill');
+
+  if (remotePillEl) {
+    const rs = ov?.remoteSummary;
+    if (rs && rs.sessions > 0) {
+      remotePillEl.hidden = false;
+      remotePillEl.classList.toggle('active', state.sourceFilter === 'remote');
+      const costStr = rs.priced && rs.costUsd != null ? ` · ${formatCurrency(rs.costUsd, settings)}` : '';
+      remotePillEl.textContent = `Remote ${rs.sessions} · ${core.formatTokens(rs.totalTokens || 0)}${costStr}`;
+      const hostLines = Array.isArray(rs.hosts) && rs.hosts.length
+        ? rs.hosts.map(h => `${h.name}: ${h.sessions} 会话 / ${core.formatTokens(h.totalTokens || 0)}`).join(' | ')
+        : 'SSH Remote 会话';
+      remotePillEl.title = `${hostLines}（点击仅看 Remote 会话）`;
+    } else {
+      remotePillEl.hidden = true;
+    }
+  }
 
   if (projPillsEl) {
     const btns = [`<button type="button" class="proj-pill${state.projectFilter === 'all' ? ' active' : ''}" data-proj="all">全部 ${allConvs.length}</button>`];
@@ -447,12 +465,15 @@ function renderSessionsBrowser(ov, settings) {
   const q = state.searchQuery.trim().toLowerCase();
   const terms = q ? q.split(/\s+/).filter(Boolean) : [];
   let filtered = allConvs.filter(c => {
+    if (state.sourceFilter === 'local' && c.isRemote) return false;
+    if (state.sourceFilter === 'remote' && !c.isRemote) return false;
     if (state.archiveFilter === 'active' && c.archived) return false;
     if (state.archiveFilter === 'archived' && !c.archived) return false;
     if (state.projectFilter !== 'all' && c.projectName !== state.projectFilter) return false;
     if (terms.length) {
       const subNames = Array.isArray(c.subagents) ? c.subagents.map(s => s.title).join(' ') : '';
-      const hay = `${c.title || ''} ${subNames} ${c.parentTitle || ''} ${c.projectName || ''} ${c.lastMessage || ''} ${c.searchText || ''} ${c.id || ''}`.toLowerCase();
+      const srcTag = c.isRemote ? `remote ssh 远端 ${c.remoteHost || ''}` : 'local 本机';
+      const hay = `${c.title || ''} ${subNames} ${c.parentTitle || ''} ${c.projectName || ''} ${srcTag} ${c.lastMessage || ''} ${c.searchText || ''} ${c.id || ''}`.toLowerCase();
       if (!terms.every(t => hay.includes(t))) return false;
     }
     return true;
@@ -487,13 +508,19 @@ function renderSessionsBrowser(ov, settings) {
 
     const card = document.createElement('button');
     card.type = 'button';
-    card.className = 'session-card';
+    card.className = `session-card${c.isRemote ? ' is-remote' : ''}`;
     let subBadge = '';
     if (c.subagentCount > 0) {
       subBadge = `<span class="sc-sub-badge" title="已合并 ${c.subagentCount} 个 Swarm / 子代理会话（合计 ${escapeHtml(core.formatTokens(c.subagentTokens || 0))}）">含 ${c.subagentCount} 个子代理</span>`;
     } else if (c.isSubagent) {
       subBadge = `<span class="sc-sub-badge" title="${escapeHtml(c.parentTitle ? `所属会话: ${c.parentTitle}` : '子代理会话')}">子代理</span>`;
     }
+    const remoteBadge = c.isRemote
+      ? `<span class="sc-remote-badge" title="SSH Remote: ${escapeHtml(c.remoteHost || 'SSH Remote')}">Remote · ${escapeHtml(c.remoteHost || 'SSH')}</span>`
+      : '';
+    const ledgerBadge = c.fromLedger
+      ? `<span class="sc-ledger-badge" title="源自本机 usage-ledger.json 统一账本">账本</span>`
+      : '';
     const archBadge = c.archived ? '<span class="sc-arch-badge">已归档</span>' : '';
     const titleHtml = terms.length ? highlightText(c.title, terms) : escapeHtml(c.title);
     let previewHtml = c.lastMessage ? `最后消息 ${escapeHtml(c.lastMessage)}` : '暂无消息预览';
@@ -515,6 +542,8 @@ function renderSessionsBrowser(ov, settings) {
       </div>
       <div class="sc-meta-row">
         <span class="sc-proj">${escapeHtml(c.projectName || '默认项目')}</span>
+        ${remoteBadge}
+        ${ledgerBadge}
         ${archBadge}
         ${subBadge}
       </div>
@@ -603,7 +632,8 @@ async function openSessionDetail(conversationId, titleHint, convSummary = null, 
 
     el('detail-dot').className = 'dot' + (hasErr ? ' err' : (isRunning ? ' run' : (latest ? ' ok' : '')));
     el('detail-title').textContent = scan?.title || titleHint || conversationId.slice(0, 8);
-    el('detail-subtitle').textContent = `${latest?.model || '未知模型'} · ${conversationId}`;
+    const remoteSub = scan?.isRemote ? ` · Remote (${scan.remoteHost || 'SSH Remote'})` : '';
+    el('detail-subtitle').textContent = `${latest?.model || '未知模型'}${remoteSub} · ${conversationId}`;
 
     const notice = el('detail-notice');
     if (isCanceled) {
@@ -704,6 +734,9 @@ function render() {
   document.querySelectorAll('.seg-tab[data-sort]').forEach(btn => {
     btn.classList.toggle('active', btn.getAttribute('data-sort') === state.sortBy);
   });
+  document.querySelectorAll('.seg-tab[data-source]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-source') === state.sourceFilter);
+  });
 
   el('ver-badge').textContent = `v${p?.version || '1.0.0'}`;
   el('date-range-pill').textContent = ov?.dateRange ? `${ov.dateRange.startDate} → ${ov.dateRange.endDate}` : '— → —';
@@ -745,15 +778,46 @@ function render() {
   if (document.activeElement !== el('rate-input')) {
     el('rate-input').value = String(settings.usdToCny || 7.25);
   }
+  const configuredRemotes = Array.isArray(settings.remoteSshHosts) ? settings.remoteSshHosts : [];
+  if (el('remote-hosts-input') && document.activeElement !== el('remote-hosts-input')) {
+    el('remote-hosts-input').value = configuredRemotes.join(', ');
+  }
+  const chipsEl = el('ssh-host-chips');
+  if (chipsEl) {
+    const availHosts = Array.isArray(p?.availableSshHosts) ? p.availableSshHosts : [];
+    const activeSet = new Set(configuredRemotes);
+    chipsEl.innerHTML = availHosts.map(h => {
+      const act = activeSet.has(h) ? ' active' : '';
+      return `<button type="button" class="ssh-chip${act}" data-ssh-host="${escapeHtml(h)}" title="点击开关同步 SSH Remote 主机 ${escapeHtml(h)}">${escapeHtml(h)}</button>`;
+    }).join('');
+    chipsEl.querySelectorAll('.ssh-chip').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const h = btn.getAttribute('data-ssh-host');
+        if (!h) return;
+        const cur = new Set(Array.isArray(state.payload?.settings?.remoteSshHosts) ? state.payload.settings.remoteSshHosts : []);
+        if (cur.has(h)) cur.delete(h);
+        else cur.add(h);
+        await saveSettingsPatch({ remoteSshHosts: Array.from(cur) });
+        refreshSnapshot(true);
+      });
+    });
+  }
   el('opt-auto-refresh').checked = settings.autoRefresh !== false;
 
   // KPIs
+  const hasRemoteKpi = (k.remoteSessions || 0) > 0 || (k.remoteTokens || 0) > 0;
   el('kpi-sessions').textContent = String(k.totalSessions ?? 0);
-  el('kpi-sessions-sub').textContent = `其中已归档 ${k.archivedSessions ?? 0} 个`;
+  el('kpi-sessions-sub').textContent = hasRemoteKpi
+    ? `本机 ${k.localSessions ?? 0} · Remote ${k.remoteSessions ?? 0}${k.archivedSessions ? ` · 归档 ${k.archivedSessions}` : ''}`
+    : `其中已归档 ${k.archivedSessions ?? 0} 个`;
   el('kpi-tokens').textContent = core.formatTokens(k.totalTokens || 0);
-  el('kpi-tokens-sub').textContent = `轮次 ${k.totalTurns || 0}`;
+  el('kpi-tokens-sub').textContent = hasRemoteKpi
+    ? `本机 ${core.formatTokens(k.localTokens || 0)} · Remote ${core.formatTokens(k.remoteTokens || 0)}`
+    : `轮次 ${k.totalTurns || 0}`;
   el('kpi-cost').textContent = formatCurrency(k.totalCostUsd, settings);
-  el('kpi-cost-sub').textContent = `已计价 ${k.pricedSessions || 0}/${k.totalSessionsInScope || 0} 个会话`;
+  el('kpi-cost-sub').textContent = hasRemoteKpi
+    ? `本机 ${formatCurrency(k.localCostUsd || 0, settings)} · Remote ${formatCurrency(k.remoteCostUsd || 0, settings)}`
+    : `已计价 ${k.pricedSessions || 0}/${k.totalSessionsInScope || 0} 个会话`;
   el('kpi-cache').textContent = k.cacheHitPct != null ? `${k.cacheHitPct.toFixed(2)}%` : '—';
   el('kpi-cache-sub').textContent = `含 ${k.cacheSessionCount || 0} 个会话`;
   el('kpi-tools').textContent = core.formatTokens(k.totalToolCalls || 0);
@@ -859,6 +923,27 @@ function bindEvents() {
       renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
       document.querySelectorAll('.seg-tab[data-sort]').forEach(b => b.classList.toggle('active', b === btn));
     });
+  });
+
+  document.querySelectorAll('.seg-tab[data-source]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.sourceFilter = btn.getAttribute('data-source') || 'all';
+      renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+      document.querySelectorAll('.seg-tab[data-source]').forEach(b => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  el('sessions-remote-pill')?.addEventListener('click', () => {
+    state.sourceFilter = state.sourceFilter === 'remote' ? 'all' : 'remote';
+    renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+    document.querySelectorAll('.seg-tab[data-source]').forEach(b => b.classList.toggle('active', b.getAttribute('data-source') === state.sourceFilter));
+  });
+
+  el('btn-save-remotes')?.addEventListener('click', async () => {
+    const raw = String(el('remote-hosts-input')?.value || '');
+    const hosts = raw.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+    await saveSettingsPatch({ remoteSshHosts: hosts });
+    refreshSnapshot(true);
   });
 
   el('hm-mode-sessions').addEventListener('click', () => {

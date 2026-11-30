@@ -174,7 +174,8 @@ function createContextViewerServer(options = {}) {
         customBudget: z.number().int().min(1000).nullable().optional(),
         currency: z.enum(['CNY', 'USD']).optional(),
         usdToCny: z.number().min(0.1).max(100).optional(),
-        autoRefresh: z.boolean().optional()
+        autoRefresh: z.boolean().optional(),
+        remoteSshHosts: z.array(z.string()).max(10).optional()
       },
       _meta: {
         ui: {

@@ -7,29 +7,42 @@ const http = require('http');
 const https = require('https');
 const { normalizeLoopbackOrigin, discoverLiveDaemonHubs } = require('../../local-api');
 const { getStateDir, isIsolatedTestPath } = require('../../asar-engine');
-const { formatTokens, formatDurationSec, formatCountdownSec, pickQuotaGroupForModel } = require('../../meter-core');
+const { formatTokens, formatDurationSec, formatCountdownSec, pickQuotaGroupForModel, summarizeSessionTotals, summarizeModelUsage, summarizeCacheReadStats, formatLocalDateKey } = require('../../meter-core');
 const {
   PROJECT_VERSION,
   collect,
   collectQuotaSummary,
   readExternalUsageLog,
+  loadLedger,
+  recordCallsToLedger,
   getSettings,
   saveSettings
 } = require('../../meter-collector');
 const {
+  TOKEN_CATEGORIES,
   resolveConversationTitle,
   computeConversationInsights,
   aggregateInsightsOverview
 } = require('./insights-aggregator');
-const { formatCurrency } = require('./pricing');
+const { formatCurrency, estimateCallCostUsd } = require('./pricing');
+const {
+  sanitizeRemoteSshHosts,
+  listSshConfigHosts,
+  probeRemoteHost,
+  openSshPortForward,
+  buildPreloadedDiskMap
+} = require('./remote-ssh');
 
 const UUID_RE = /^[a-f\d-]{36}$/i;
 const INSIGHTS_CACHE_VERSION = 5;
 const DEFAULT_SYNC_BUDGET_MS = 12000;
+const REMOTE_SYNC_TTL_MS = 60 * 1000;
+const _lastRemoteSyncAt = new Map();
 const DEFAULT_INSIGHTS_UI_SETTINGS = {
   currency: 'CNY',
   usdToCny: 7.25,
-  autoRefresh: true
+  autoRefresh: true,
+  remoteSshHosts: []
 };
 const _httpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
 const _httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 8, rejectUnauthorized: false });
@@ -170,7 +183,8 @@ function getInsightsUiSettings(options = {}) {
     ...base,
     currency,
     usdToCny: Number.isFinite(rate) && rate >= 0.1 && rate <= 100 ? Number(rate.toFixed(2)) : 7.25,
-    autoRefresh: raw?.autoRefresh !== false
+    autoRefresh: raw?.autoRefresh !== false,
+    remoteSshHosts: sanitizeRemoteSshHosts(raw?.remoteSshHosts)
   };
 }
 
@@ -182,18 +196,19 @@ function saveInsightsUiSettings(patch = {}, options = {}) {
     ? Number(parsedRate.toFixed(2))
     : current.usdToCny;
   const nextAutoRefresh = patch.autoRefresh !== undefined ? Boolean(patch.autoRefresh) : current.autoRefresh;
+  const nextRemotes = patch.remoteSshHosts !== undefined
+    ? sanitizeRemoteSshHosts(patch.remoteSshHosts)
+    : sanitizeRemoteSshHosts(current.remoteSshHosts);
 
   const uiPath = path.join(resolveStateDir(options), 'mcp-insights-settings.json');
-  writeJsonAtomicSync(uiPath, {
+  const persisted = {
     currency: nextCurrency,
     usdToCny: nextRate,
-    autoRefresh: nextAutoRefresh
-  });
-  return {
-    currency: nextCurrency,
-    usdToCny: nextRate,
-    autoRefresh: nextAutoRefresh
+    autoRefresh: nextAutoRefresh,
+    remoteSshHosts: nextRemotes
   };
+  writeJsonAtomicSync(uiPath, persisted);
+  return persisted;
 }
 
 function parseProtoJsonString(rawQuoted) {
@@ -422,7 +437,9 @@ async function listConversationSummaries(conn, options = {}) {
   const summaries = raw?.trajectorySummaries && typeof raw.trajectorySummaries === 'object'
     ? raw.trajectorySummaries
     : {};
-  const diskMap = discoverDiskConversations(options);
+  const diskMap = options.preloadedDiskMap instanceof Map
+    ? options.preloadedDiskMap
+    : discoverDiskConversations(options);
   const byId = new Map();
 
   for (const [id, s] of Object.entries(summaries)) {
@@ -586,7 +603,11 @@ async function fetchFullConversationData(conn, id, summary, options = {}) {
     },
     steps,
     gmRows,
-    { id }
+    {
+      id,
+      isRemote: Boolean(options.isRemote),
+      remoteHost: options.remoteHost || ''
+    }
   );
 }
 
@@ -601,6 +622,505 @@ async function runWithConcurrency(items, limit, worker) {
   });
   await Promise.all(runners);
   return results;
+}
+
+function extractCallsAndMetaForLedger(convRecords = []) {
+  const calls = [];
+  const seenCallIds = new Set();
+  const trajectoryMeta = {};
+
+  for (const rec of Array.isArray(convRecords) ? convRecords : []) {
+    if (!rec || !rec.id) continue;
+    const isRemote = Boolean(rec.isRemote);
+    const remoteHost = isRemote ? (String(rec.remoteHost || 'SSH Remote').trim() || 'SSH Remote') : null;
+    if (!rec.fromLedger) {
+      trajectoryMeta[rec.id] = {
+        stepCount: Number(rec.steps || 0),
+        updatedAt: rec.lastModifiedTime || '',
+        createdTime: rec.createdTime || '',
+        title: rec.title || '',
+        projectName: rec.projectName || '',
+        archived: Boolean(rec.archived),
+        isRemote,
+        remoteHost,
+        ...(rec.parentConversationId ? { parentConversationId: rec.parentConversationId } : {}),
+        ...(rec.rootConversationId ? { rootConversationId: rec.rootConversationId } : {})
+      };
+    }
+
+    for (const [dk, bucket] of Object.entries(rec.byDay || {})) {
+      for (const c of Array.isArray(bucket?.calls) ? bucket.calls : []) {
+        if (!c || !c.callId || seenCallIds.has(c.callId)) continue;
+        seenCallIds.add(c.callId);
+        calls.push({
+          ...c,
+          conversationId: rec.id,
+          dateKey: c.dateKey || dk,
+          isRemote: Boolean(c.isRemote || isRemote),
+          ...(c.remoteHost || remoteHost ? { remoteHost: c.remoteHost || remoteHost } : {})
+        });
+      }
+    }
+  }
+  return { calls, trajectoryMeta };
+}
+
+function buildLedgerConversationRecord(cid, rawCalls = [], trajMeta = null) {
+  const callsList = Array.isArray(rawCalls) ? rawCalls : [];
+  if (!callsList.length) return null;
+
+  const isRemote = Boolean(trajMeta?.isRemote || callsList.some(c => c?.isRemote));
+  const remoteHost = isRemote
+    ? (String(trajMeta?.remoteHost || callsList.find(c => c?.remoteHost)?.remoteHost || 'SSH Remote').trim() || 'SSH Remote')
+    : '';
+
+  const byDay = {};
+  const enrichedCalls = [];
+  let totalCostUsd = 0;
+  let pricedCalls = 0;
+  let latestDateKey = '';
+
+  for (const raw of callsList) {
+    if (!raw) continue;
+    const dk = raw.date || raw.dateKey || formatLocalDateKey(trajMeta?.updatedAt || Date.now());
+    if (dk && (!latestDateKey || dk > latestDateKey)) latestDateKey = dk;
+
+    const inputTokens = Math.max(0, Number(raw.inputTokens ?? 0) || 0);
+    const cacheWriteTokens = Math.max(0, Number(raw.cacheWriteTokens ?? 0) || 0);
+    const cacheReadTokens = Math.max(0, Number(raw.cacheReadTokens ?? 0) || 0);
+    const outputTokens = Math.max(0, Number(raw.outputTokens ?? 0) || 0);
+    const thinkingTokens = Math.max(0, Number(raw.thinkingTokens ?? 0) || 0);
+    const totalInput = inputTokens + cacheWriteTokens + cacheReadTokens;
+    const totalTokens = Math.max(0, Number(raw.totalTokens ?? (totalInput + outputTokens)) || 0);
+    if (totalTokens <= 0) continue;
+
+    const costInput = {
+      callId: raw.callId,
+      model: raw.model || 'Unknown',
+      isExternal: Boolean(raw.isExternal),
+      source: raw.source || null,
+      inputTokens,
+      cacheWriteTokens,
+      cacheReadTokens,
+      totalInput,
+      uncachedInput: inputTokens,
+      outputTokens,
+      thinkingTokens,
+      responseTokens: Math.max(0, outputTokens - thinkingTokens),
+      totalTokens,
+      hasInputCacheFields: (inputTokens + cacheWriteTokens + cacheReadTokens) > 0,
+      dateKey: dk,
+      isRemote: Boolean(raw.isRemote || isRemote),
+      ...(raw.remoteHost || remoteHost ? { remoteHost: raw.remoteHost || remoteHost } : {})
+    };
+    const costInfo = estimateCallCostUsd(costInput);
+    const enriched = {
+      ...costInput,
+      costUsd: costInfo.costUsd,
+      priced: costInfo.priced
+    };
+    enrichedCalls.push(enriched);
+    if (costInfo.priced && costInfo.costUsd !== null) {
+      totalCostUsd += costInfo.costUsd;
+      pricedCalls++;
+    }
+
+    if (!byDay[dk]) {
+      byDay[dk] = {
+        totalTokens: 0,
+        totalInput: 0,
+        uncachedInput: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalOutput: 0,
+        callCount: 0,
+        costUsd: 0,
+        pricedCalls: 0,
+        calls: []
+      };
+    }
+    const dm = byDay[dk];
+    dm.totalTokens += totalTokens;
+    dm.totalInput += totalInput;
+    dm.uncachedInput += inputTokens;
+    dm.cacheRead += cacheReadTokens;
+    dm.cacheWrite += cacheWriteTokens;
+    dm.totalOutput += outputTokens;
+    dm.callCount += 1;
+    if (costInfo.priced && costInfo.costUsd !== null) {
+      dm.costUsd += costInfo.costUsd;
+      dm.pricedCalls += 1;
+    }
+    dm.calls.push(enriched);
+  }
+
+  if (!enrichedCalls.length) return null;
+
+  const sessionTotals = summarizeSessionTotals(enrichedCalls);
+  const sessionCache = summarizeCacheReadStats(enrichedCalls);
+  const fallbackIso = latestDateKey ? `${latestDateKey}T12:00:00` : new Date().toISOString();
+  const lastModifiedTime = String(trajMeta?.updatedAt || fallbackIso);
+  const createdTime = String(trajMeta?.createdTime || lastModifiedTime);
+  const dateKey = formatLocalDateKey(lastModifiedTime) || latestDateKey || formatLocalDateKey(Date.now());
+  const lastCall = enrichedCalls[enrichedCalls.length - 1];
+
+  const tokenWeights = {};
+  for (const cat of TOKEN_CATEGORIES) tokenWeights[cat.key] = 0;
+  tokenWeights.tools = sessionTotals.totalInput;
+  tokenWeights.thinking = sessionTotals.thinkingTokens;
+  tokenWeights.assistant = Math.max(0, sessionTotals.totalOutput - sessionTotals.thinkingTokens);
+
+  const title = String(trajMeta?.title || '').trim()
+    || (isRemote ? `${remoteHost} · ${cid.slice(0, 8)}` : cid.slice(0, 8));
+  const projectName = String(trajMeta?.projectName || '').trim()
+    || (isRemote ? remoteHost : '默认项目');
+
+  return {
+    id: cid,
+    title,
+    isRemote,
+    remoteHost,
+    fromLedger: true,
+    isSubagent: Boolean(trajMeta?.parentConversationId),
+    subagentRole: '',
+    parentConversationId: trajMeta?.parentConversationId || null,
+    rootConversationId: trajMeta?.rootConversationId || null,
+    projectId: null,
+    hasSubagentCalls: false,
+    sideQuestionCascadeIds: [],
+    projectName,
+    archived: Boolean(trajMeta?.archived),
+    status: 'CASCADE_RUN_STATUS_IDLE',
+    createdTime,
+    lastModifiedTime,
+    dateKey,
+    turns: 0,
+    steps: Number(trajMeta?.stepCount || enrichedCalls.length),
+    lastMessage: isRemote
+      ? `来自 SSH Remote (${remoteHost}) 每日账本汇总`
+      : '来自每日用量账本汇总',
+    searchText: `${title} ${projectName} ${remoteHost} ${lastCall?.model || ''}`.trim(),
+    latestContext: lastCall ? {
+      used: lastCall.totalInput + lastCall.outputTokens,
+      budget: null,
+      percent: null,
+      model: lastCall.model || '',
+      status: 'settled',
+      error: '',
+      errorClassification: { kind: 'none', serviceLimit: null },
+      cacheHitRate: sessionCache.cacheReadPct,
+      speed: null
+    } : null,
+    totals: {
+      totalTokens: sessionTotals.totalTokens,
+      totalInput: sessionTotals.totalInput,
+      uncachedInput: sessionTotals.uncachedInput,
+      cacheRead: sessionTotals.cacheRead,
+      cacheWrite: sessionTotals.cacheWrite,
+      totalOutput: sessionTotals.totalOutput,
+      thinkingTokens: sessionTotals.thinkingTokens,
+      callCount: sessionTotals.callCount,
+      cacheReadPct: sessionCache.cacheReadPct,
+      costUsd: pricedCalls > 0 ? Number(totalCostUsd.toFixed(6)) : null,
+      priced: pricedCalls > 0
+    },
+    tokenWeights,
+    timing: {
+      waitSec: 0,
+      modelCalls: enrichedCalls.length,
+      thinkingSec: 0,
+      thinkingBlocks: 0,
+      responseSec: 0,
+      responseBlocks: 0,
+      toolArgsSec: 0,
+      toolArgBlocks: 0,
+      toolExecSec: 0,
+      toolExecCount: 0,
+      otherSec: 0,
+      activeDurationSec: 0,
+      outputTokens: sessionTotals.totalOutput,
+      streamingSec: 0
+    },
+    skills: { counts: {}, totalLoads: 0, textTokensEstimate: 0 },
+    tools: { counts: {}, totalCalls: 0, totalExecSec: 0, mergedExecSec: 0 },
+    commands: { counts: {}, totalCommands: 0 },
+    byDay
+  };
+}
+
+function getCachedRecordsForHost(cacheEntries, host) {
+  const prefix = `remote:${host}:`;
+  const out = [];
+  for (const [k, entry] of Object.entries(cacheEntries || {})) {
+    if (k.startsWith(prefix) && entry?.record) {
+      out.push({ ...entry.record, isRemote: true, remoteHost: host });
+    }
+  }
+  return out;
+}
+
+async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries, childrenByRootCache, syncBudgetMs, errors }) {
+  const prefix = `remote:${host}:`;
+  const ttlKey = `${stateDir}|${host}`;
+  const cachedRecords = getCachedRecordsForHost(cacheEntries, host);
+  const lastAt = _lastRemoteSyncAt.get(ttlKey) || 0;
+  if (!force && cachedRecords.length > 0 && (Date.now() - lastAt) < REMOTE_SYNC_TTL_MS) {
+    return {
+      host,
+      ok: true,
+      status: 'cached',
+      count: cachedRecords.length,
+      pending: 0,
+      records: cachedRecords,
+      cacheDirty: false
+    };
+  }
+
+  let tunnel = null;
+  let cacheDirty = false;
+  let pending = 0;
+  try {
+    const probe = await probeRemoteHost(host, options);
+    const hubs = Array.isArray(probe?.hubs) ? probe.hubs : [];
+    const hub = hubs[0] || null;
+    if (!hub || !hub.httpPort || !hub.csrfToken) {
+      if (cachedRecords.length > 0) {
+        return { host, ok: true, status: 'cached', count: cachedRecords.length, pending: 0, records: cachedRecords, cacheDirty: false };
+      }
+      const msg = `SSH ${host} 未检测到运行中的 Antigravity 服务`;
+      errors.push(msg);
+      return { host, ok: false, status: 'offline', count: 0, pending: 0, error: msg, records: [], cacheDirty: false };
+    }
+
+    tunnel = await openSshPortForward(host, hub.httpPort, options);
+    const remoteConn = { origin: tunnel.origin, csrfToken: hub.csrfToken, source: `ssh:${host}` };
+    const preloadedDiskMap = buildPreloadedDiskMap(probe.diskConversations || []);
+    const summaries = await listConversationSummaries(remoteConn, {
+      ...options,
+      disableDiskScan: true,
+      preloadedDiskMap
+    });
+
+    const hits = [];
+    const toFetch = [];
+    for (const item of summaries) {
+      const { id, summary, fromLs, hasKnownStepCount, diskMtimeMs, diskSize } = item;
+      const cKey = `${prefix}${id}`;
+      const stepCount = Number(summary.stepCount ?? 0);
+      const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
+      const status = String(summary.status || '');
+      const cached = cacheEntries[cKey];
+      const isRunning = status === 'CASCADE_RUN_STATUS_RUNNING';
+
+      const lsCacheHit = fromLs !== false &&
+        cached?.lastModifiedTime === lastModifiedTime &&
+        cached?.status === status &&
+        (!hasKnownStepCount || cached?.stepCount === stepCount);
+      const diskCacheHit = fromLs === false &&
+        diskMtimeMs &&
+        cached?.diskMtimeMs === diskMtimeMs &&
+        cached?.diskSize === diskSize;
+
+      if (!force && !isRunning && cached?.record && (lsCacheHit || diskCacheHit)) {
+        hits.push({
+          ...cached.record,
+          isRemote: true,
+          remoteHost: host,
+          archived: Boolean(summary?.annotations?.archived ?? cached.record.archived),
+          ...(summary?.annotations?.title ? { title: String(summary.annotations.title).trim() } : {})
+        });
+      } else {
+        toFetch.push(item);
+      }
+    }
+
+    const fetched = new Array(toFetch.length);
+    const startMs = Date.now();
+    let cursor = 0;
+    let fetchedPass = 0;
+    const concurrency = Math.min(4, toFetch.length);
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (cursor < toFetch.length) {
+        if (fetchedPass > 0 && syncBudgetMs > 0 && (Date.now() - startMs) >= syncBudgetMs) break;
+        const idx = cursor++;
+        const { id, summary, diskMtimeMs, diskSize } = toFetch[idx];
+        const cKey = `${prefix}${id}`;
+        const cached = cacheEntries[cKey];
+        try {
+          const rec = await fetchFullConversationData(remoteConn, id, summary, {
+            ...options,
+            isRemote: true,
+            remoteHost: host
+          });
+          cacheEntries[cKey] = {
+            stepCount: Number(rec?.steps ?? summary.stepCount ?? 0),
+            lastModifiedTime: String(rec?.lastModifiedTime || summary.lastModifiedTime || ''),
+            status: String(rec?.status || summary.status || ''),
+            ...(diskMtimeMs ? { diskMtimeMs, diskSize } : {}),
+            record: rec
+          };
+          cacheDirty = true;
+          fetchedPass++;
+          fetched[idx] = rec;
+        } catch {
+          if (cached?.record) {
+            fetched[idx] = { ...cached.record, isRemote: true, remoteHost: host };
+          }
+        }
+      }
+    }));
+
+    pending += Math.max(0, toFetch.length - cursor);
+    const records = [...hits, ...fetched.filter(Boolean)];
+    // Preserve cached records not in the latest top 500 if any existed previously
+    const seenIds = new Set(records.map(r => r.id));
+    for (const oldRec of cachedRecords) {
+      if (!seenIds.has(oldRec.id) && preloadedDiskMap.has(oldRec.id)) {
+        records.push(oldRec);
+        seenIds.add(oldRec.id);
+      }
+    }
+
+    // Discover remote subagent children when ConversationService is supported
+    const convSvcSupported = summaries.some(s => s.convSvcSupported);
+    if (convSvcSupported && (syncBudgetMs <= 0 || (Date.now() - startMs) < syncBudgetMs)) {
+      const rootCandidates = records.filter(r => !r.isSubagent && r.hasSubagentCalls);
+      await runWithConcurrency(rootCandidates, 4, async rootRec => {
+        const rootKey = `${prefix}${rootRec.id}`;
+        const cachedChildren = childrenByRootCache[rootKey];
+        const isRunning = rootRec.status === 'CASCADE_RUN_STATUS_RUNNING';
+        let childItems = null;
+        if (!force && !isRunning && cachedChildren && cachedChildren.lastModifiedTime === rootRec.lastModifiedTime && Array.isArray(cachedChildren.items)) {
+          childItems = cachedChildren.items;
+        } else {
+          const got = await listAllConversationsViaService(remoteConn, {
+            ...options,
+            includeArchived: true,
+            parentConversationId: rootRec.id
+          });
+          if (Array.isArray(got)) {
+            childItems = got;
+            childrenByRootCache[rootKey] = { lastModifiedTime: rootRec.lastModifiedTime, items: got };
+            cacheDirty = true;
+          }
+        }
+        for (const ch of Array.isArray(childItems) ? childItems : []) {
+          if (!ch?.id || !UUID_RE.test(ch.id) || seenIds.has(ch.id)) continue;
+          seenIds.add(ch.id);
+          const chKey = `${prefix}${ch.id}`;
+          const chSummary = buildSummaryFromConversationItem(ch, null);
+          const cachedCh = cacheEntries[chKey];
+          if (!force && cachedCh?.record && cachedCh.lastModifiedTime === String(chSummary.lastModifiedTime || '')) {
+            records.push({ ...cachedCh.record, isRemote: true, remoteHost: host });
+          } else {
+            try {
+              const chRec = await fetchFullConversationData(remoteConn, ch.id, chSummary, {
+                ...options,
+                isRemote: true,
+                remoteHost: host
+              });
+              cacheEntries[chKey] = {
+                stepCount: Number(chRec?.steps ?? 0),
+                lastModifiedTime: String(chRec?.lastModifiedTime || chSummary.lastModifiedTime || ''),
+                status: String(chRec?.status || chSummary.status || ''),
+                record: chRec
+              };
+              cacheDirty = true;
+              records.push(chRec);
+            } catch {}
+          }
+        }
+      });
+    }
+
+    _lastRemoteSyncAt.set(ttlKey, Date.now());
+    return {
+      host,
+      ok: true,
+      status: 'synced',
+      count: records.length,
+      pending,
+      records,
+      cacheDirty
+    };
+  } catch (err) {
+    const msg = `SSH ${host} 同步失败${cachedRecords.length ? '（已使用缓存）' : ''}: ${err?.message || err}`;
+    errors.push(msg);
+    return {
+      host,
+      ok: cachedRecords.length > 0,
+      status: cachedRecords.length > 0 ? 'cached-fallback' : 'error',
+      count: cachedRecords.length,
+      pending: 0,
+      error: msg,
+      records: cachedRecords,
+      cacheDirty
+    };
+  } finally {
+    if (tunnel && typeof tunnel.close === 'function') {
+      try { tunnel.close(); } catch {}
+    }
+  }
+}
+
+function mergeLedgerAndRecords(convRecords, { stateDir, disableLedgerSync = false }) {
+  if (disableLedgerSync) return convRecords;
+
+  // 1) Sync OUT: persist local + direct-SSH calls & trajectory metadata into usage-ledger.json
+  try {
+    const { calls: outCalls, trajectoryMeta } = extractCallsAndMetaForLedger(convRecords);
+    if (outCalls.length > 0 || Object.keys(trajectoryMeta).length > 0) {
+      recordCallsToLedger(outCalls, { stateDir, trajectoryMeta });
+    }
+  } catch {}
+
+  // 2) Sync IN: pull calls & remote markers from usage-ledger.json (e.g. capsule SSH sessions)
+  let ledger = null;
+  try {
+    ledger = loadLedger({ stateDir })?.data || null;
+  } catch {
+    ledger = null;
+  }
+  if (!ledger) return convRecords;
+
+  const ledgerMetaMap = ledger.syncedTrajectories && typeof ledger.syncedTrajectories === 'object'
+    ? ledger.syncedTrajectories
+    : {};
+  const callsByCid = new Map();
+  for (const [callId, entry] of Object.entries(ledger.calls || {})) {
+    if (!entry || typeof entry !== 'object') continue;
+    const explicitCid = typeof entry.conversationId === 'string' && UUID_RE.test(entry.conversationId.trim())
+      ? entry.conversationId.trim()
+      : null;
+    const m = !explicitCid ? String(callId).match(/^([a-f\d-]{36})(?:#|$)/i) : null;
+    const cid = explicitCid || m?.[1] || null;
+    if (!cid) continue;
+    if (!callsByCid.has(cid)) callsByCid.set(cid, []);
+    callsByCid.get(cid).push({ ...entry, callId });
+  }
+
+  const byId = new Map();
+  for (const rec of convRecords) {
+    if (!rec || !rec.id) continue;
+    const meta = ledgerMetaMap[rec.id];
+    const cidCalls = callsByCid.get(rec.id) || [];
+    const ledgerRemote = Boolean(meta?.isRemote || cidCalls.some(c => c?.isRemote));
+    const ledgerHost = String(meta?.remoteHost || cidCalls.find(c => c?.remoteHost)?.remoteHost || '').trim();
+    const enriched = (!rec.isRemote && ledgerRemote)
+      ? { ...rec, isRemote: true, remoteHost: rec.remoteHost || ledgerHost || 'SSH Remote' }
+      : rec;
+    byId.set(rec.id, enriched);
+  }
+
+  // Synthesize ledger-only sessions (e.g., capsule-recorded SSH Remote sessions when SSH direct sync isn't active)
+  for (const [cid, cidCalls] of callsByCid.entries()) {
+    if (byId.has(cid)) continue;
+    const meta = ledgerMetaMap[cid] || null;
+    const rec = buildLedgerConversationRecord(cid, cidCalls, meta);
+    if (rec) byId.set(cid, rec);
+  }
+
+  return Array.from(byId.values());
 }
 
 function buildInsightsSummaryText(overview, quota, settings) {
@@ -864,8 +1384,71 @@ async function fetchInsightsOverview(args = {}, options = {}) {
       } catch {}
     }
   } else if (Object.keys(cacheEntries).length > 0) {
-    convRecords = Object.values(cacheEntries).map(e => e?.record).filter(Boolean);
+    convRecords = Object.entries(cacheEntries)
+      .filter(([k, e]) => !k.startsWith('remote:') && e?.record)
+      .map(([, e]) => e.record);
   }
+
+  // Direct SSH Remote host sync (or cached fallback when offline / within TTL)
+  const configuredRemoteHosts = sanitizeRemoteSshHosts(
+    options.remoteSshHosts !== undefined ? options.remoteSshHosts : settings.remoteSshHosts
+  );
+  const remoteSyncStatus = [];
+  if (configuredRemoteHosts.length > 0) {
+    const syncBudgetMs = Number.isFinite(Number(options.syncBudgetMs))
+      ? Number(options.syncBudgetMs)
+      : DEFAULT_SYNC_BUDGET_MS;
+    const existingIds = new Set(convRecords.map(r => r.id));
+    for (const host of configuredRemoteHosts) {
+      const res = await syncRemoteSshHost({
+        host,
+        force,
+        stateDir,
+        options,
+        cacheEntries,
+        childrenByRootCache,
+        syncBudgetMs,
+        errors
+      });
+      if (res.cacheDirty) cacheDirty = true;
+      pendingCount += Number(res.pending || 0);
+      remoteSyncStatus.push({
+        host: res.host,
+        ok: res.ok,
+        status: res.status,
+        count: res.count,
+        error: res.error || null
+      });
+      for (const rRec of res.records || []) {
+        if (!rRec || !rRec.id) continue;
+        if (existingIds.has(rRec.id)) {
+          // Prefer SSH remote attribution when the remote record is fresher or already tracked remotely
+          const idx = convRecords.findIndex(x => x.id === rRec.id);
+          if (idx !== -1 && (Date.parse(rRec.lastModifiedTime || '') || 0) >= (Date.parse(convRecords[idx].lastModifiedTime || '') || 0)) {
+            convRecords[idx] = rRec;
+          }
+        } else {
+          existingIds.add(rRec.id);
+          convRecords.push(rRec);
+        }
+      }
+    }
+    if (cacheDirty) {
+      try {
+        writeJsonAtomicSync(cachePath, {
+          version: INSIGHTS_CACHE_VERSION,
+          entries: cacheEntries,
+          childrenByRoot: childrenByRootCache
+        });
+      } catch {}
+    }
+  }
+
+  // Bidirectional sync with usage-ledger.json (local + capsule SSH Remote sessions)
+  convRecords = mergeLedgerAndRecords(convRecords, {
+    stateDir,
+    disableLedgerSync: options.disableLedgerSync === true
+  });
 
   const refreshAuth = async () => {
     const fresh = resolveLsConnection({ ...options, preferDaemon: true }) || resolveLsConnection(options);
@@ -899,12 +1482,15 @@ async function fetchInsightsOverview(args = {}, options = {}) {
     options.defaultConversationId || env.ANTIGRAVITY_CONVERSATION_ID
   );
 
-  const ok = Boolean(conn && errors.every(e => !e.includes('Language Server')));
+  const ok = Boolean((conn || convRecords.length > 0) && errors.every(e => !e.includes('Language Server')));
+  const availableSshHosts = listSshConfigHosts(options);
   const payload = {
     ok,
     version: PROJECT_VERSION,
     lsSource: conn?.source || null,
     activeConversationId,
+    availableSshHosts,
+    remoteSyncStatus,
     syncStatus: {
       total: summaries.length,
       loaded: convRecords.length,
@@ -937,6 +1523,70 @@ function pickActiveConversationId(conversations, explicitId, defaultId) {
   return list[0]?.id || null;
 }
 
+function buildFallbackDetailScan(cid, cachedRecord, ledgerData) {
+  const recFromCache = cachedRecord || null;
+  let recFromLedger = null;
+  if (!recFromCache && ledgerData?.calls) {
+    const cidCalls = [];
+    for (const [callId, entry] of Object.entries(ledgerData.calls)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const entryCid = typeof entry.conversationId === 'string' ? entry.conversationId.trim().toLowerCase() : '';
+      const matchedByPrefix = String(callId).toLowerCase().startsWith(cid.toLowerCase()) &&
+        (!String(callId).slice(cid.length) || String(callId).slice(cid.length).startsWith('#'));
+      if (entryCid === cid.toLowerCase() || matchedByPrefix) {
+        cidCalls.push({ ...entry, callId });
+      }
+    }
+    const meta = ledgerData.syncedTrajectories?.[cid] || null;
+    recFromLedger = buildLedgerConversationRecord(cid, cidCalls, meta);
+  }
+  const rec = recFromCache || recFromLedger;
+  if (!rec) return null;
+
+  const calls = [];
+  for (const bucket of Object.values(rec.byDay || {})) {
+    for (const c of bucket?.calls || []) calls.push(c);
+  }
+  const sessionModels = summarizeModelUsage(calls);
+  const sessionCache = summarizeCacheReadStats(calls);
+  const lastCall = calls[calls.length - 1] || null;
+  const ctx = rec.latestContext || (lastCall ? {
+    used: (lastCall.totalInput || 0) + (lastCall.outputTokens || 0),
+    budget: null,
+    percent: null,
+    model: lastCall.model || '',
+    status: 'settled',
+    cacheHitRate: sessionCache.cacheReadPct
+  } : null);
+
+  return {
+    version: PROJECT_VERSION,
+    conversation: cid,
+    title: rec.title,
+    isRemote: Boolean(rec.isRemote),
+    remoteHost: rec.remoteHost || '',
+    fromLedger: Boolean(rec.fromLedger),
+    cascadeStatus: rec.status || 'CASCADE_RUN_STATUS_IDLE',
+    lastModifiedTime: rec.lastModifiedTime || '',
+    latest: ctx,
+    sessionSpeed: { avgTps: null, count: 0 },
+    sessionCache: {
+      ...sessionCache,
+      totalInput: rec.totals?.totalInput || sessionCache.totalInput || 0
+    },
+    sessionTotals: rec.totals,
+    sessionModels,
+    recentCalls: calls.slice(-6).reverse().map(c => ({
+      totalInput: c.totalInput,
+      cacheReadPct: c.totalInput > 0 && c.cacheReadTokens != null ? (c.cacheReadTokens / c.totalInput) * 100 : null,
+      outputTokens: c.outputTokens,
+      ttftSec: null,
+      streamingTps: null
+    })),
+    scannedAt: Date.now()
+  };
+}
+
 async function fetchConversationDetail(conversationId, options = {}) {
   const cid = String(conversationId || '').trim();
   if (!UUID_RE.test(cid)) {
@@ -945,20 +1595,58 @@ async function fetchConversationDetail(conversationId, options = {}) {
   const stateDir = resolveStateDir(options);
   const settings = getInsightsUiSettings({ stateDir });
   let conn = resolveLsConnection(options);
-  if (!conn) {
-    throw new Error('未检测到运行中的 Antigravity Language Server');
-  }
   const refreshAuth = async () => {
     const fresh = resolveLsConnection({ ...options, preferDaemon: true }) || resolveLsConnection(options);
     if (fresh) conn = fresh;
     return fresh;
   };
-  const scan = await collect(conn.origin, cid, {
-    csrfToken: conn.csrfToken,
-    refreshAuth,
-    force: true,
-    stateDir
-  });
+
+  const cachePath = path.join(stateDir, 'insights-cache.json');
+  const rawCache = readJsonSafe(cachePath, { version: INSIGHTS_CACHE_VERSION, entries: {} });
+  const entries = rawCache?.version === INSIGHTS_CACHE_VERSION && rawCache?.entries ? rawCache.entries : {};
+  let cachedRec = entries[cid]?.record || null;
+  if (!cachedRec) {
+    for (const [k, entry] of Object.entries(entries)) {
+      if (k.startsWith('remote:') && k.endsWith(`:${cid}`) && entry?.record) {
+        cachedRec = { ...entry.record, isRemote: true };
+        break;
+      }
+    }
+  }
+  let ledgerData = null;
+  try { ledgerData = loadLedger({ stateDir })?.data || null; } catch {}
+
+  let scan = null;
+  let localErr = null;
+  if (conn) {
+    try {
+      scan = await collect(conn.origin, cid, {
+        csrfToken: conn.csrfToken,
+        refreshAuth,
+        force: true,
+        stateDir
+      });
+    } catch (err) {
+      localErr = err;
+    }
+  }
+
+  if (!scan) {
+    scan = buildFallbackDetailScan(cid, cachedRec, ledgerData);
+    if (!scan) {
+      throw localErr || new Error('未检测到运行中的 Antigravity Language Server');
+    }
+  } else {
+    const ledgerRemoteMeta = ledgerData?.syncedTrajectories?.[cid];
+    if (cachedRec?.isRemote || ledgerRemoteMeta?.isRemote) {
+      scan = {
+        ...scan,
+        isRemote: true,
+        remoteHost: cachedRec?.remoteHost || ledgerRemoteMeta?.remoteHost || 'SSH Remote'
+      };
+    }
+  }
+
   return {
     payload: {
       ok: true,
@@ -980,7 +1668,12 @@ function updateSettingsFromApp(args = {}, options = {}) {
       return { ok: false, error: savedBase.error, settings: getInsightsUiSettings({ stateDir }) };
     }
   }
-  if (args.currency !== undefined || args.usdToCny !== undefined || args.autoRefresh !== undefined) {
+  if (
+    args.currency !== undefined ||
+    args.usdToCny !== undefined ||
+    args.autoRefresh !== undefined ||
+    args.remoteSshHosts !== undefined
+  ) {
     saveInsightsUiSettings(args, { stateDir });
   }
   return {

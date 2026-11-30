@@ -794,4 +794,48 @@ describe('meter-collector', () => {
     assert.equal(resolved.latest.cacheHitRate, 90);
     assert.equal(resolved.latest.speed.displayTps, 200);
   });
+
+  it('persists isRemote, remoteHost, and trajectory metadata when recording calls to unified ledger', () => {
+    const { recordCallsToLedger, loadLedger } = require('../meter-collector');
+    const cid = '22222222-3333-4444-5555-666666666666';
+    recordCallsToLedger(
+      [
+        {
+          callId: `${cid}#0`,
+          dateKey: '2026-11-30',
+          inputTokens: 1000,
+          cacheWriteTokens: 0,
+          cacheReadTokens: 4000,
+          outputTokens: 300,
+          thinkingTokens: 100,
+          model: 'Gemini 4 Hydrogen (High)'
+        }
+      ],
+      {
+        stateDir: tmpDir,
+        conversationId: cid,
+        isRemote: true,
+        remoteHost: 'gpu-cluster-01',
+        trajectoryMeta: {
+          [cid]: {
+            stepCount: 12,
+            updatedAt: '2026-11-30T10:00:00Z',
+            title: 'Remote Training Job',
+            projectName: 'llm-pretrain',
+            isRemote: true,
+            remoteHost: 'gpu-cluster-01'
+          }
+        }
+      }
+    );
+
+    const { data } = loadLedger({ stateDir: tmpDir });
+    assert.equal(data.calls[`${cid}#0`].conversationId, cid);
+    assert.equal(data.calls[`${cid}#0`].isRemote, true);
+    assert.equal(data.calls[`${cid}#0`].remoteHost, 'gpu-cluster-01');
+    assert.equal(data.syncedTrajectories[cid].isRemote, true);
+    assert.equal(data.syncedTrajectories[cid].remoteHost, 'gpu-cluster-01');
+    assert.equal(data.syncedTrajectories[cid].title, 'Remote Training Job');
+    assert.equal(data.syncedTrajectories[cid].projectName, 'llm-pretrain');
+  });
 });

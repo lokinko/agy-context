@@ -913,6 +913,9 @@ function computeConversationInsights(summary, steps = [], gmRows = [], options =
   return {
     id,
     title,
+    isRemote: Boolean(options.isRemote),
+    remoteHost: String(options.remoteHost || '').trim(),
+    fromLedger: Boolean(options.fromLedger),
     isSubagent,
     subagentRole,
     parentConversationId,
@@ -1239,12 +1242,18 @@ function mergeSubagentsIntoRootRecords(convRecords = []) {
 
     const isAnyRunning = allGroup.some(r => r.status === 'CASCADE_RUN_STATUS_RUNNING');
     const hasSubagentCalls = allGroup.some(r => r.hasSubagentCalls);
+    const isRemote = Boolean(root.isRemote || children.some(c => c.isRemote));
+    const remoteHost = String(root.remoteHost || children.find(c => c.remoteHost)?.remoteHost || '').trim();
+    const fromLedger = Boolean(root.fromLedger && children.every(c => c.fromLedger));
     const resolvedProjectName = (root.projectName && root.projectName !== '默认项目')
       ? root.projectName
       : (allGroup.find(r => r.projectName && r.projectName !== '默认项目')?.projectName || root.projectName || '默认项目');
 
     return {
       ...root,
+      isRemote,
+      remoteHost,
+      fromLedger,
       projectName: resolvedProjectName,
       hasSubagentCalls,
       status: isAnyRunning ? 'CASCADE_RUN_STATUS_RUNNING' : root.status,
@@ -1372,6 +1381,13 @@ function aggregateInsightsOverview(convRecords = [], options = {}) {
   let cacheSessions = 0;
   let cacheTotalIn = 0;
   let cacheTotalRead = 0;
+  let localSessions = 0;
+  let remoteSessions = 0;
+  let localTokens = 0;
+  let remoteTokens = 0;
+  let localCostUsd = 0;
+  let remoteCostUsd = 0;
+  const remoteHostStats = new Map();
 
   for (const conv of list) {
     const dayKeys = Object.keys(conv.byDay || {}).filter(dk => isDateInWindow(dk, bounds, dateFilter));
@@ -1430,6 +1446,31 @@ function aggregateInsightsOverview(convRecords = [], options = {}) {
     if (convPriced) {
       totalCostUsd += convCost;
       pricedSessions++;
+    }
+    const isRemoteConv = Boolean(conv.isRemote);
+    const remoteHostLabel = isRemoteConv ? (String(conv.remoteHost || '').trim() || 'SSH Remote') : '';
+    if (isRemoteConv) {
+      remoteSessions++;
+      remoteTokens += convTokens;
+      if (convPriced) remoteCostUsd += convCost;
+      const hEntry = remoteHostStats.get(remoteHostLabel) || {
+        name: remoteHostLabel,
+        sessions: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        priced: false
+      };
+      hEntry.sessions += 1;
+      hEntry.totalTokens += convTokens;
+      if (convPriced) {
+        hEntry.costUsd += convCost;
+        hEntry.priced = true;
+      }
+      remoteHostStats.set(remoteHostLabel, hEntry);
+    } else {
+      localSessions++;
+      localTokens += convTokens;
+      if (convPriced) localCostUsd += convCost;
     }
     if (conv.archived) archivedSessions++;
     if (convIn > 0) {
@@ -1536,6 +1577,9 @@ function aggregateInsightsOverview(convRecords = [], options = {}) {
     scopedConversations.push({
       id: conv.id,
       title: conv.title,
+      isRemote: isRemoteConv,
+      remoteHost: remoteHostLabel,
+      fromLedger: Boolean(conv.fromLedger),
       isSubagent: Boolean(conv.isSubagent),
       subagentRole: conv.subagentRole || '',
       parentConversationId: conv.parentConversationId || null,
@@ -1735,10 +1779,16 @@ function aggregateInsightsOverview(convRecords = [], options = {}) {
     },
     kpis: {
       totalSessions: scopedConversations.length,
+      localSessions,
+      remoteSessions,
       archivedSessions,
       totalTokens,
+      localTokens,
+      remoteTokens,
       totalTurns,
       totalCostUsd: pricedSessions > 0 ? Number(totalCostUsd.toFixed(6)) : null,
+      localCostUsd: localCostUsd > 0 ? Number(localCostUsd.toFixed(6)) : 0,
+      remoteCostUsd: remoteCostUsd > 0 ? Number(remoteCostUsd.toFixed(6)) : 0,
       pricedSessions,
       totalSessionsInScope: scopedConversations.length,
       cacheHitPct,
@@ -1748,6 +1798,15 @@ function aggregateInsightsOverview(convRecords = [], options = {}) {
       activeDurationSec: timingTotalSec,
       totalModelCalls: timingSums.modelCalls,
       avgOutputTps
+    },
+    remoteSummary: {
+      sessions: remoteSessions,
+      totalTokens: remoteTokens,
+      costUsd: remoteSessions > 0 && remoteCostUsd > 0 ? Number(remoteCostUsd.toFixed(6)) : null,
+      priced: remoteCostUsd > 0,
+      hosts: Array.from(remoteHostStats.values())
+        .map(h => ({ ...h, costUsd: h.priced ? Number(h.costUsd.toFixed(6)) : null }))
+        .sort((a, b) => (b.totalTokens - a.totalTokens) || a.name.localeCompare(b.name))
     },
     dailySeries,
     tokenBreakdown: {

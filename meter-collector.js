@@ -719,9 +719,24 @@ function persistLedger(ledgerPath, data, options = {}) {
   _ledgerWriteTimers.set(ledgerPath, timer);
 }
 
-function mergeCallsIntoLedger(ledgerData, calls = [], fallbackDate = null) {
+function extractLedgerProjectName(summary) {
+  const arr = Array.isArray(summary?.workspaces) ? summary.workspaces : [];
+  for (const w of arr) {
+    const raw = String(w?.workspaceFolderAbsoluteUri || w?.gitRootAbsoluteUri || w?.path || '').trim();
+    if (!raw) continue;
+    const cleaned = decodeURIComponent(raw).replace(/\\/g, '/').replace(/\/+$/, '');
+    const parts = cleaned.split('/').filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  return '';
+}
+
+function mergeCallsIntoLedger(ledgerData, calls = [], fallbackDate = null, options = {}) {
   let changed = false;
   const fallbackKey = formatLocalDateKey(fallbackDate || Date.now());
+  const defaultIsRemote = options?.isRemote === true;
+  const defaultRemoteHost = typeof options?.remoteHost === 'string' ? options.remoteHost.trim() : '';
+  const defaultConversationId = typeof options?.conversationId === 'string' ? options.conversationId.trim() : '';
   for (const c of calls) {
     if (!c || !c.callId) continue;
     const rawIn = Math.max(0, Number(c.inputTokens ?? 0) || 0);
@@ -747,10 +762,18 @@ function mergeCallsIntoLedger(ledgerData, calls = [], fallbackDate = null) {
       totalTokens: total,
       model: c.model || existing?.model || ''
     };
+    const cid = String(c.conversationId || defaultConversationId || existing?.conversationId || '').trim();
+    if (cid) next.conversationId = cid;
     if (c.isExternal || existing?.isExternal) {
       next.isExternal = true;
       next.source = c.source || existing?.source || 'external-api';
       next.sourceType = c.sourceType || existing?.sourceType || 'step';
+    }
+    const isRemote = Boolean(c.isRemote || defaultIsRemote || existing?.isRemote);
+    if (isRemote) {
+      next.isRemote = true;
+      const hostLabel = String(c.remoteHost || defaultRemoteHost || existing?.remoteHost || 'SSH Remote').trim();
+      if (hostLabel) next.remoteHost = hostLabel;
     }
     if (
       !existing ||
@@ -761,9 +784,12 @@ function mergeCallsIntoLedger(ledgerData, calls = [], fallbackDate = null) {
       existing.outputTokens !== next.outputTokens ||
       existing.thinkingTokens !== next.thinkingTokens ||
       existing.model !== next.model ||
+      (existing.conversationId || null) !== (next.conversationId || null) ||
       Boolean(existing.isExternal) !== Boolean(next.isExternal) ||
       (existing.source || null) !== (next.source || null) ||
-      (existing.sourceType || null) !== (next.sourceType || null)
+      (existing.sourceType || null) !== (next.sourceType || null) ||
+      Boolean(existing.isRemote) !== Boolean(next.isRemote) ||
+      (existing.remoteHost || null) !== (next.remoteHost || null)
     ) {
       ledgerData.calls[c.callId] = next;
       changed = true;
@@ -772,10 +798,56 @@ function mergeCallsIntoLedger(ledgerData, calls = [], fallbackDate = null) {
   return changed;
 }
 
+function mergeTrajectoryMetaIntoLedger(ledgerData, trajectoryMeta = null) {
+  if (!trajectoryMeta || typeof trajectoryMeta !== 'object') return false;
+  if (!ledgerData.syncedTrajectories || typeof ledgerData.syncedTrajectories !== 'object') {
+    ledgerData.syncedTrajectories = {};
+  }
+  let changed = false;
+  for (const [cid, meta] of Object.entries(trajectoryMeta)) {
+    if (!cid || !meta || typeof meta !== 'object') continue;
+    const prev = ledgerData.syncedTrajectories[cid] || {};
+    const next = { ...prev };
+    if (meta.stepCount !== undefined && meta.stepCount !== null) next.stepCount = Number(meta.stepCount) || 0;
+    if (meta.updatedAt) next.updatedAt = String(meta.updatedAt);
+    if (meta.createdTime && !next.createdTime) next.createdTime = String(meta.createdTime);
+    if (meta.title) next.title = String(meta.title).trim();
+    if (meta.projectName) next.projectName = String(meta.projectName).trim();
+    if (meta.archived !== undefined) next.archived = Boolean(meta.archived);
+    if (meta.isRemote || prev.isRemote) {
+      next.isRemote = true;
+      const host = String(meta.remoteHost || prev.remoteHost || 'SSH Remote').trim();
+      if (host) next.remoteHost = host;
+    }
+    if (
+      prev.stepCount !== next.stepCount ||
+      prev.updatedAt !== next.updatedAt ||
+      prev.createdTime !== next.createdTime ||
+      prev.title !== next.title ||
+      prev.projectName !== next.projectName ||
+      Boolean(prev.archived) !== Boolean(next.archived) ||
+      Boolean(prev.isRemote) !== Boolean(next.isRemote) ||
+      (prev.remoteHost || null) !== (next.remoteHost || null)
+    ) {
+      ledgerData.syncedTrajectories[cid] = next;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function recordCallsToLedger(calls = [], options = {}) {
-  if (!Array.isArray(calls) || calls.length === 0) return { ok: true, changed: false };
+  const hasCalls = Array.isArray(calls) && calls.length > 0;
+  const hasMeta = Boolean(options?.trajectoryMeta && Object.keys(options.trajectoryMeta).length > 0);
+  if (!hasCalls && !hasMeta) return { ok: true, changed: false };
   const { path: ledgerPath, data } = loadLedger(options);
-  const changed = mergeCallsIntoLedger(data, calls, options.fallbackDate);
+  let changed = false;
+  if (hasCalls && mergeCallsIntoLedger(data, calls, options.fallbackDate, options)) {
+    changed = true;
+  }
+  if (hasMeta && mergeTrajectoryMetaIntoLedger(data, options.trajectoryMeta)) {
+    changed = true;
+  }
   if (changed) {
     persistLedger(ledgerPath, data, options);
   }
@@ -855,9 +927,20 @@ async function collectDailyUsage(origin = null, options = {}) {
             if (c) parsed.push(c);
           }
           const combinedCalls = stepExternalCalls.length ? [...parsed, ...stepExternalCalls] : parsed;
-          if (mergeCallsIntoLedger(ledger, combinedCalls, defaultDate)) ledgerChanged = true;
-          ledger.syncedTrajectories[cid] = { stepCount, updatedAt };
-          ledgerChanged = true;
+          if (mergeCallsIntoLedger(ledger, combinedCalls, defaultDate, { ...options, conversationId: cid })) ledgerChanged = true;
+          const metaChanged = mergeTrajectoryMetaIntoLedger(ledger, {
+            [cid]: {
+              stepCount,
+              updatedAt,
+              createdTime: summary?.createdTime || '',
+              title: String(summary?.summary || summary?.title || summary?.annotations?.title || '').trim(),
+              projectName: extractLedgerProjectName(summary),
+              archived: summary?.annotations?.archived,
+              isRemote: options?.isRemote === true,
+              remoteHost: options?.remoteHost || null
+            }
+          });
+          if (metaChanged) ledgerChanged = true;
         } catch {}
       }
 
@@ -1072,7 +1155,23 @@ async function collect(origin, id, options = {}) {
 
       if (!shouldSkipAutoLedgerWrite(options)) {
         try {
-          recordCallsToLedger(allSessionCalls, { stateDir: options.stateDir, fallbackDate });
+          recordCallsToLedger(allSessionCalls, {
+            stateDir: options.stateDir,
+            fallbackDate,
+            conversationId: id,
+            isRemote: options?.isRemote === true,
+            remoteHost: options?.remoteHost || null,
+            trajectoryMeta: {
+              [id]: {
+                stepCount: steps.length,
+                updatedAt: full.lastModifiedTime || fallbackDate,
+                createdTime: full.createdTime || '',
+                title,
+                isRemote: options?.isRemote === true,
+                remoteHost: options?.remoteHost || null
+              }
+            }
+          });
         } catch {}
       }
 
@@ -1355,6 +1454,7 @@ module.exports = {
   collectDailyUsage,
   collectQuotaSummary,
   resolveLatestAndCalls,
+  loadLedger,
   recordCallsToLedger,
   getExternalUsageLogPath,
   readExternalUsageLog,

@@ -217,6 +217,29 @@ button, input, select {
   background: var(--bg);
 }
 .s-input.small { width: 64px; }
+.s-input.wide { width: 200px; max-width: 100%; }
+.ssh-host-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.ssh-chip {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.ssh-chip:hover { color: var(--fg); background: var(--hover); }
+.ssh-chip.active {
+  color: #0284c7;
+  border-color: rgba(14, 165, 233, 0.5);
+  background: rgba(14, 165, 233, 0.14);
+  font-weight: 600;
+}
 .s-check {
   display: inline-flex;
   align-items: center;
@@ -830,6 +853,54 @@ button, input, select {
 .session-card:hover {
   border-color: rgba(59, 130, 246, 0.55);
   background: var(--hover);
+}
+.session-card.is-remote {
+  border-left: 3px solid #0ea5e9;
+}
+
+.remote-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(14, 165, 233, 0.35);
+  background: rgba(14, 165, 233, 0.1);
+  color: #0284c7;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.remote-summary-pill[hidden] { display: none; }
+.remote-summary-pill.active,
+.remote-summary-pill:hover {
+  background: rgba(14, 165, 233, 0.18);
+  border-color: rgba(14, 165, 233, 0.55);
+}
+
+.sc-remote-badge {
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #0284c7;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(14, 165, 233, 0.4);
+  background: rgba(14, 165, 233, 0.12);
+}
+
+.sc-ledger-badge {
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #059669;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.1);
 }
 
 .sc-top {
