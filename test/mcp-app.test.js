@@ -18,6 +18,9 @@ const {
   extractCommandsFromSteps,
   buildConversationSearchText,
   computeConversationInsights,
+  mergeSubagentsIntoRootRecords,
+  buildCompactOverviewDataset,
+  aggregateFromCompactDataset,
   aggregateInsightsOverview
 } = require('../mcp-app/src/insights-aggregator');
 
@@ -1244,6 +1247,184 @@ describe('MCP App plugin (context-viewer)', () => {
       assert.equal(offlineRes.payload.remoteSyncStatus[0].status, 'cached-fallback');
     } finally {
       await new Promise(r => remoteServer.close(r));
+    }
+  });
+
+  it('maintains exact parity between aggregateFromCompactDataset and aggregateInsightsOverview across ranges and dateFilters', () => {
+    const tToday = '2026-11-30T10:00:00Z';
+    const t5d = '2026-11-25T10:00:00Z';
+    const t20d = '2026-11-10T10:00:00Z';
+
+    const makeConv = (id, ts, model, inTok, readTok, outTok, isRemote = false) => computeConversationInsights(
+      {
+        trajectoryId: id,
+        summary: `Session ${id.slice(0, 4)}`,
+        createdTime: ts,
+        lastModifiedTime: ts,
+        workspaces: [{ workspaceFolderAbsoluteUri: 'file:///workspace/demo' }]
+      },
+      [
+        { userInput: { userResponse: 'run build' }, metadata: { createdAt: ts } },
+        {
+          type: 'CORTEX_STEP_TYPE_RUN_COMMAND',
+          runCommand: { commandLine: 'npm test' },
+          metadata: { createdAt: ts, startedAt: ts, completedAt: ts, toolCall: { name: 'run_command' } }
+        },
+        { plannerResponse: { response: 'ok', thinking: 'hmm', toolCalls: [{ id: 't1' }] }, metadata: { createdAt: ts } }
+      ],
+      [
+        {
+          invocationId: `gm-${id.slice(0, 8)}`,
+          stepIndices: [2],
+          createdAt: ts,
+          chatModel: {
+            modelDisplayName: model,
+            timeToFirstToken: '0.5s',
+            streamingDuration: '2.0s',
+            usage: { inputTokens: inTok, cacheReadTokens: readTok, outputTokens: outTok, thinkingOutputTokens: Math.round(outTok / 2), responseOutputTokens: Math.floor(outTok / 2) },
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 200000 } }
+          }
+        }
+      ],
+      { id, isRemote, remoteHost: isRemote ? 'dev-ssh' : '' }
+    );
+
+    const records = [
+      makeConv('11111111-1111-1111-1111-111111111111', tToday, 'Gemini 4 Hydrogen (High)', 1200, 8800, 300, false),
+      makeConv('22222222-2222-2222-2222-222222222222', t5d, 'Claude Opus 5.5', 800, 4200, 200, true),
+      makeConv('33333333-3333-3333-3333-333333333333', t20d, 'Gemini 4 Neon (High)', 600, 3400, 150, false)
+    ];
+    const ext = [
+      {
+        callId: 'ext:standalone-1',
+        dateKey: '2026-11-30',
+        model: 'codex/gpt-6.2-sol',
+        isExternal: true,
+        source: 'codex-api',
+        inputTokens: 500,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 1500,
+        totalInput: 2000,
+        outputTokens: 400,
+        thinkingTokens: 100,
+        totalTokens: 2400
+      }
+    ];
+
+    const dataset = buildCompactOverviewDataset(mergeSubagentsIntoRootRecords(records), {
+      todayKey: '2026-11-30',
+      externalCalls: ext
+    });
+
+    for (const q of [
+      { range: 'today' },
+      { range: '7d' },
+      { range: '30d' },
+      { range: 'all' },
+      { range: '30d', dateFilter: '2026-11-25' }
+    ]) {
+      const a = aggregateInsightsOverview(records, { ...q, todayKey: '2026-11-30', externalCalls: ext });
+      const b = aggregateFromCompactDataset(dataset, { ...q, todayKey: '2026-11-30' });
+      assert.deepEqual(b, a);
+    }
+  });
+
+  it('caches unchanged RUNNING trajectories and throttles ConversationService on non-forced refreshes', async () => {
+    const runningCid = '55555555-6666-7777-8888-999999999999';
+    let stepCount = 2;
+    let modIso = '2026-11-30T10:00:00Z';
+    let trajFetchCount = 0;
+    let convSvcFetchCount = 0;
+
+    const srv = http.createServer((req, res) => {
+      if (req.headers['x-codeium-csrf-token'] !== 'tok-cache') {
+        res.writeHead(401);
+        res.end('unauthorized');
+        return;
+      }
+      const method = req.url.split('/').pop();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (method === 'GetAllCascadeTrajectories') {
+        res.end(JSON.stringify({
+          trajectorySummaries: {
+            [runningCid]: {
+              summary: 'Running Task',
+              status: 'CASCADE_RUN_STATUS_RUNNING',
+              stepCount,
+              lastModifiedTime: modIso,
+              createdTime: modIso
+            }
+          }
+        }));
+      } else if (method === 'ListConversations') {
+        convSvcFetchCount++;
+        res.end(JSON.stringify({ conversations: [] }));
+      } else if (method === 'GetCascadeTrajectory') {
+        trajFetchCount++;
+        res.end(JSON.stringify({
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          lastModifiedTime: modIso,
+          numTotalSteps: stepCount,
+          numTotalGeneratorMetadata: 1,
+          trajectory: {
+            steps: [
+              { userInput: { userResponse: 'hello' }, metadata: { createdAt: modIso } },
+              { plannerResponse: { response: `step-${stepCount}` }, metadata: { createdAt: modIso } }
+            ],
+            generatorMetadata: [
+              {
+                invocationId: 'inv-run-1',
+                stepIndices: [1],
+                createdAt: modIso,
+                chatModel: {
+                  modelDisplayName: 'Gemini 4 Hydrogen (High)',
+                  usage: { inputTokens: 1000, cacheReadTokens: 2000, outputTokens: 200 },
+                  chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 200000 } }
+                }
+              }
+            ]
+          }
+        }));
+      } else {
+        res.end('{}');
+      }
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+
+    try {
+      const baseOpts = {
+        stateDir: tmpDir,
+        disableDiskScan: true,
+        env: {
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'tok-cache'
+        }
+      };
+
+      const res1 = await fetchInsightsOverview({ range: '30d', force: false }, baseOpts);
+      assert.ok(res1.payload.overviewDataset);
+      assert.equal(trajFetchCount, 1);
+      assert.equal(convSvcFetchCount, 1);
+
+      // Second warm call with unchanged stepCount & lastModifiedTime: must reuse RUNNING cache and throttled ConversationService
+      await fetchInsightsOverview({ range: '7d', force: false }, baseOpts);
+      assert.equal(trajFetchCount, 1);
+      assert.equal(convSvcFetchCount, 1);
+
+      // When the running trajectory actually advances, stepCount changes and must re-fetch immediately
+      stepCount = 4;
+      modIso = '2026-11-30T10:01:00Z';
+      await fetchInsightsOverview({ range: '30d', force: false }, baseOpts);
+      assert.equal(trajFetchCount, 2);
+      assert.equal(convSvcFetchCount, 1);
+
+      // Forced refresh bypasses both caches
+      await fetchInsightsOverview({ range: '30d', force: true }, baseOpts);
+      assert.equal(trajFetchCount, 3);
+      assert.equal(convSvcFetchCount, 2);
+    } finally {
+      await new Promise(r => srv.close(r));
     }
   });
 });

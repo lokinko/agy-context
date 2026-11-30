@@ -22,6 +22,7 @@ const {
   TOKEN_CATEGORIES,
   resolveConversationTitle,
   computeConversationInsights,
+  buildOverviewAndDataset,
   aggregateInsightsOverview
 } = require('./insights-aggregator');
 const { formatCurrency, estimateCallCostUsd } = require('./pricing');
@@ -37,7 +38,11 @@ const UUID_RE = /^[a-f\d-]{36}$/i;
 const INSIGHTS_CACHE_VERSION = 5;
 const DEFAULT_SYNC_BUDGET_MS = 12000;
 const REMOTE_SYNC_TTL_MS = 60 * 1000;
+const CONV_SVC_TTL_MS = 5 * 60 * 1000;
 const _lastRemoteSyncAt = new Map();
+const _insightsCacheMem = new Map();
+const _convSvcCache = new Map();
+const _ledgerSyncedOnce = new Set();
 const DEFAULT_INSIGHTS_UI_SETTINGS = {
   currency: 'CNY',
   usdToCny: 7.25,
@@ -171,6 +176,31 @@ function writeJsonAtomicSync(filePath, data) {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
   fs.renameSync(tmp, filePath);
+}
+
+function readInsightsCacheSync(cachePath) {
+  const fallback = { version: INSIGHTS_CACHE_VERSION, entries: {}, childrenByRoot: {} };
+  try {
+    if (!fs.existsSync(cachePath)) return fallback;
+    const st = fs.statSync(cachePath);
+    const cached = _insightsCacheMem.get(cachePath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.data) {
+      return cached.data;
+    }
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    _insightsCacheMem.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data: parsed });
+    return parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeInsightsCacheSync(cachePath, data) {
+  writeJsonAtomicSync(cachePath, data);
+  try {
+    const st = fs.statSync(cachePath);
+    _insightsCacheMem.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data });
+  } catch {}
 }
 
 function getInsightsUiSettings(options = {}) {
@@ -430,9 +460,22 @@ function buildSummaryFromConversationItem(c, existing = null) {
 }
 
 async function listConversationSummaries(conn, options = {}) {
+  const svcCacheKey = `${conn.origin}|${options.includeArchived ? '1' : '0'}`;
+  const cachedSvc = !options.force && !options.disableConvSvcCache && !options.parentConversationId
+    ? _convSvcCache.get(svcCacheKey)
+    : null;
+  const svcFresh = Boolean(cachedSvc && (Date.now() - cachedSvc.at) < CONV_SVC_TTL_MS);
+
   const [raw, convSvcList] = await Promise.all([
     callLsMethod(conn, 'GetAllCascadeTrajectories', {}, options),
-    listAllConversationsViaService(conn, options)
+    svcFresh
+      ? Promise.resolve(cachedSvc.list)
+      : listAllConversationsViaService(conn, options).then(list => {
+          if (!options.parentConversationId && !options.disableConvSvcCache && list !== undefined) {
+            _convSvcCache.set(svcCacheKey, { at: Date.now(), list });
+          }
+          return list;
+        })
   ]);
   const summaries = raw?.trajectorySummaries && typeof raw.trajectorySummaries === 'object'
     ? raw.trajectorySummaries
@@ -921,7 +964,7 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
         cached?.diskMtimeMs === diskMtimeMs &&
         cached?.diskSize === diskSize;
 
-      if (!force && !isRunning && cached?.record && (lsCacheHit || diskCacheHit)) {
+      if (!force && cached?.record && (lsCacheHit || diskCacheHit)) {
         hits.push({
           ...cached.record,
           isRemote: true,
@@ -988,9 +1031,8 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
       await runWithConcurrency(rootCandidates, 4, async rootRec => {
         const rootKey = `${prefix}${rootRec.id}`;
         const cachedChildren = childrenByRootCache[rootKey];
-        const isRunning = rootRec.status === 'CASCADE_RUN_STATUS_RUNNING';
         let childItems = null;
-        if (!force && !isRunning && cachedChildren && cachedChildren.lastModifiedTime === rootRec.lastModifiedTime && Array.isArray(cachedChildren.items)) {
+        if (!force && cachedChildren && cachedChildren.lastModifiedTime === rootRec.lastModifiedTime && Array.isArray(cachedChildren.items)) {
           childItems = cachedChildren.items;
         } else {
           const got = await listAllConversationsViaService(remoteConn, {
@@ -1063,16 +1105,18 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
   }
 }
 
-function mergeLedgerAndRecords(convRecords, { stateDir, disableLedgerSync = false }) {
+function mergeLedgerAndRecords(convRecords, { stateDir, disableLedgerSync = false, skipSyncOut = false }) {
   if (disableLedgerSync) return convRecords;
 
   // 1) Sync OUT: persist local + direct-SSH calls & trajectory metadata into usage-ledger.json
-  try {
-    const { calls: outCalls, trajectoryMeta } = extractCallsAndMetaForLedger(convRecords);
-    if (outCalls.length > 0 || Object.keys(trajectoryMeta).length > 0) {
-      recordCallsToLedger(outCalls, { stateDir, trajectoryMeta });
-    }
-  } catch {}
+  if (!skipSyncOut) {
+    try {
+      const { calls: outCalls, trajectoryMeta } = extractCallsAndMetaForLedger(convRecords);
+      if (outCalls.length > 0 || Object.keys(trajectoryMeta).length > 0) {
+        recordCallsToLedger(outCalls, { stateDir, trajectoryMeta });
+      }
+    } catch {}
+  }
 
   // 2) Sync IN: pull calls & remote markers from usage-ledger.json (e.g. capsule SSH sessions)
   let ledger = null;
@@ -1158,7 +1202,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
   const errors = [];
 
   const cachePath = path.join(stateDir, 'insights-cache.json');
-  const rawCache = readJsonSafe(cachePath, { version: INSIGHTS_CACHE_VERSION, entries: {}, childrenByRoot: {} });
+  const rawCache = readInsightsCacheSync(cachePath);
   const cacheValid = rawCache?.version === INSIGHTS_CACHE_VERSION;
   const cacheEntries = cacheValid && rawCache?.entries && typeof rawCache.entries === 'object'
     ? rawCache.entries
@@ -1171,12 +1215,12 @@ async function fetchInsightsOverview(args = {}, options = {}) {
   let summaries = [];
   if (conn) {
     try {
-      summaries = await listConversationSummaries(conn, options);
+      summaries = await listConversationSummaries(conn, { ...options, force });
     } catch (err) {
       const altConn = resolveLsConnection({ ...options, preferDaemon: conn.source === 'env' });
       if (altConn && (altConn.origin !== conn.origin || altConn.csrfToken !== conn.csrfToken)) {
         try {
-          summaries = await listConversationSummaries(altConn, options);
+          summaries = await listConversationSummaries(altConn, { ...options, force });
           conn = altConn;
         } catch (err2) {
           errors.push(err2?.message || String(err2));
@@ -1203,7 +1247,6 @@ async function fetchInsightsOverview(args = {}, options = {}) {
       const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
       const status = String(summary.status || '');
       const cached = cacheEntries[id];
-      const isRunning = status === 'CASCADE_RUN_STATUS_RUNNING';
 
       const lsCacheHit = fromLs !== false &&
         cached?.lastModifiedTime === lastModifiedTime &&
@@ -1214,7 +1257,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
         cached?.diskMtimeMs === diskMtimeMs &&
         cached?.diskSize === diskSize;
 
-      if (!force && !isRunning && cached?.record && (lsCacheHit || diskCacheHit)) {
+      if (!force && cached?.record && (lsCacheHit || diskCacheHit)) {
         const syncedRecord = {
           ...cached.record,
           archived: Boolean(summary?.annotations?.archived ?? cached.record.archived),
@@ -1264,7 +1307,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
             fetchedRecords[idx] = record;
             if (fetchedThisPass % 8 === 0) {
               try {
-                writeJsonAtomicSync(cachePath, {
+                writeInsightsCacheSync(cachePath, {
                   version: INSIGHTS_CACHE_VERSION,
                   entries: cacheEntries,
                   childrenByRoot: childrenByRootCache
@@ -1305,11 +1348,9 @@ async function fetchInsightsOverview(args = {}, options = {}) {
 
       await runWithConcurrency(rootCandidates, 4, async rootRec => {
         const cachedRootChildren = childrenByRootCache[rootRec.id];
-        const isRunning = rootRec.status === 'CASCADE_RUN_STATUS_RUNNING';
         let childItems = null;
         if (
           !force &&
-          !isRunning &&
           cachedRootChildren &&
           cachedRootChildren.lastModifiedTime === rootRec.lastModifiedTime &&
           Array.isArray(cachedRootChildren.items)
@@ -1352,10 +1393,8 @@ async function fetchInsightsOverview(args = {}, options = {}) {
           const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
           const status = String(summary.status || '');
           const cached = cacheEntries[id];
-          const isRunning = status === 'CASCADE_RUN_STATUS_RUNNING';
           if (
             !force &&
-            !isRunning &&
             cached?.record &&
             cached?.lastModifiedTime === lastModifiedTime &&
             cached?.status === status
@@ -1376,7 +1415,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
 
     if (cacheDirty) {
       try {
-        writeJsonAtomicSync(cachePath, {
+        writeInsightsCacheSync(cachePath, {
           version: INSIGHTS_CACHE_VERSION,
           entries: cacheEntries,
           childrenByRoot: childrenByRootCache
@@ -1435,7 +1474,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
     }
     if (cacheDirty) {
       try {
-        writeJsonAtomicSync(cachePath, {
+        writeInsightsCacheSync(cachePath, {
           version: INSIGHTS_CACHE_VERSION,
           entries: cacheEntries,
           childrenByRoot: childrenByRootCache
@@ -1445,10 +1484,15 @@ async function fetchInsightsOverview(args = {}, options = {}) {
   }
 
   // Bidirectional sync with usage-ledger.json (local + capsule SSH Remote sessions)
+  const skipLedgerSyncOut = !cacheDirty && !force && !configuredRemoteHosts.length && _ledgerSyncedOnce.has(stateDir);
   convRecords = mergeLedgerAndRecords(convRecords, {
     stateDir,
-    disableLedgerSync: options.disableLedgerSync === true
+    disableLedgerSync: options.disableLedgerSync === true,
+    skipSyncOut: skipLedgerSyncOut
   });
+  if (options.disableLedgerSync !== true) {
+    _ledgerSyncedOnce.add(stateDir);
+  }
 
   const refreshAuth = async () => {
     const fresh = resolveLsConnection({ ...options, preferDaemon: true }) || resolveLsConnection(options);
@@ -1470,7 +1514,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
     externalCalls = readExternalUsageLog({ stateDir });
   } catch {}
 
-  const overview = aggregateInsightsOverview(convRecords, {
+  const { overview, dataset: overviewDataset } = buildOverviewAndDataset(convRecords, {
     range,
     dateFilter,
     externalCalls
@@ -1497,6 +1541,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
       pending: pendingCount
     },
     overview,
+    overviewDataset,
     quota,
     settings,
     errors,
@@ -1602,7 +1647,7 @@ async function fetchConversationDetail(conversationId, options = {}) {
   };
 
   const cachePath = path.join(stateDir, 'insights-cache.json');
-  const rawCache = readJsonSafe(cachePath, { version: INSIGHTS_CACHE_VERSION, entries: {} });
+  const rawCache = readInsightsCacheSync(cachePath);
   const entries = rawCache?.version === INSIGHTS_CACHE_VERSION && rawCache?.entries ? rawCache.entries : {};
   let cachedRec = entries[cid]?.record || null;
   if (!cachedRec) {
@@ -1682,6 +1727,13 @@ function updateSettingsFromApp(args = {}, options = {}) {
   };
 }
 
+function clearCachesForTest() {
+  _lastRemoteSyncAt.clear();
+  _insightsCacheMem.clear();
+  _convSvcCache.clear();
+  _ledgerSyncedOnce.clear();
+}
+
 module.exports = {
   normalizeLsAddress,
   resolveLsConnection,
@@ -1694,5 +1746,6 @@ module.exports = {
   fetchInsightsOverview,
   fetchDashboardData: fetchInsightsOverview,
   fetchConversationDetail,
-  updateSettingsFromApp
+  updateSettingsFromApp,
+  clearCachesForTest
 };

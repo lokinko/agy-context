@@ -1,6 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 const core = require('../../meter-core.js');
 const { formatCurrency } = require('./pricing.js');
+const { aggregateFromCompactDataset } = require('./overview-client-aggregator.js');
 
 const RANK_COLORS = ['#ec4899', '#f59e0b', '#10b981', '#3b82f6', '#a855f7', '#06b6d4', '#22c55e', '#f43f5e'];
 const MODEL_COLORS = ['#10b981', '#3b82f6', '#a855f7', '#f59e0b', '#06b6d4', '#ec4899'];
@@ -18,7 +19,9 @@ const state = {
   showSettings: false,
   loading: false,
   inFlight: false,
-  clientError: null
+  clientError: null,
+  _heatmapRenderKey: '',
+  _searchTimer: null
 };
 
 const app = new App({ name: 'Context Viewer', version: '1.0.0' }, {});
@@ -227,14 +230,6 @@ function renderDailyDualChart(series, settings) {
   });
 
   wrap.innerHTML = `<svg class="dual-chart-svg" viewBox="0 0 ${W} ${H}">${gridLines.join('')}${bars.join('')}</svg>`;
-  wrap.querySelectorAll('.chart-day-grp[data-date]').forEach(grp => {
-    grp.addEventListener('click', () => {
-      const dk = grp.getAttribute('data-date');
-      if (!dk) return;
-      state.dateFilter = state.dateFilter === dk ? null : dk;
-      refreshSnapshot(false);
-    });
-  });
 }
 
 function renderDonuts(ov, settings) {
@@ -349,9 +344,24 @@ function renderHeatmap(cells) {
 
   const list = Array.isArray(cells) ? cells : [];
   if (!list.length) {
+    state._heatmapRenderKey = '';
     wrap.innerHTML = '<div class="empty-state">暂无活跃度记录</div>';
     return;
   }
+
+  let metricSum = 0;
+  for (const c of list) {
+    metricSum += state.heatmapMode === 'sessions' ? (c.sessions || 0) : (c.totalTokens || 0);
+  }
+  const renderKey = `${state.heatmapMode}|${list.length}|${list[0]?.date || ''}|${list[list.length - 1]?.date || ''}|${metricSum}`;
+  if (state._heatmapRenderKey === renderKey && wrap.querySelector('.hm-body')) {
+    wrap.querySelectorAll('.hm-cell[data-date]').forEach(btn => {
+      const dk = btn.getAttribute('data-date');
+      btn.classList.toggle('selected', state.dateFilter === dk);
+    });
+    return;
+  }
+  state._heatmapRenderKey = renderKey;
 
   // Group into 12 columns (each 7 days; align to Sunday-Saturday or rolling 7-day columns)
   const weeks = [];
@@ -386,14 +396,6 @@ function renderHeatmap(cells) {
       ${weekColsHtml}
     </div>
   `;
-
-  wrap.querySelectorAll('.hm-cell[data-date]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const dk = btn.getAttribute('data-date');
-      state.dateFilter = state.dateFilter === dk ? null : dk;
-      refreshSnapshot(false);
-    });
-  });
 }
 
 function renderRankList(containerEl, metaEl, data, unitText, emptyText) {
@@ -495,7 +497,7 @@ function renderSessionsBrowser(ov, settings) {
     return;
   }
 
-  gridEl.innerHTML = '';
+  const frag = document.createDocumentFragment();
   for (const c of filtered) {
     const ctx = c.latestContext;
     const budget = settings?.customBudget || ctx?.budget || null;
@@ -567,8 +569,9 @@ function renderSessionsBrowser(ov, settings) {
       <div class="sc-last-msg">${previewHtml}</div>
     `;
     card.addEventListener('click', () => openSessionDetail(c.id, c.title, c));
-    gridEl.appendChild(card);
+    frag.appendChild(card);
   }
+  gridEl.replaceChildren(frag);
 }
 
 async function openSessionDetail(conversationId, titleHint, convSummary = null, parentContext = null) {
@@ -847,6 +850,19 @@ function syncRefreshButtons() {
   }
 }
 
+function applyLocalDateView() {
+  const ds = state.payload?.overviewDataset;
+  if (ds) {
+    state.payload.overview = aggregateFromCompactDataset(ds, {
+      range: state.range,
+      dateFilter: state.dateFilter
+    });
+    render();
+    return;
+  }
+  refreshSnapshot(false);
+}
+
 async function refreshSnapshot(force = false) {
   if (state.inFlight) return;
   state.inFlight = true;
@@ -861,6 +877,12 @@ async function refreshSnapshot(force = false) {
     });
     if (res?.structuredContent) {
       state.payload = res.structuredContent;
+      if (state.payload.overviewDataset) {
+        state.payload.overview = aggregateFromCompactDataset(state.payload.overviewDataset, {
+          range: state.range,
+          dateFilter: state.dateFilter
+        });
+      }
       state.clientError = null;
     }
   } catch (err) {
@@ -906,14 +928,30 @@ function bindEvents() {
   el('btn-sessions-refresh')?.addEventListener('click', () => refreshSnapshot(true));
   el('btn-clear-date').addEventListener('click', () => {
     state.dateFilter = null;
-    refreshSnapshot(false);
+    applyLocalDateView();
+  });
+
+  el('daily-chart-wrap')?.addEventListener('click', e => {
+    const grp = e.target?.closest?.('.chart-day-grp[data-date]');
+    const dk = grp?.getAttribute('data-date');
+    if (!dk) return;
+    state.dateFilter = state.dateFilter === dk ? null : dk;
+    applyLocalDateView();
+  });
+
+  el('heatmap-wrap')?.addEventListener('click', e => {
+    const btn = e.target?.closest?.('.hm-cell[data-date]');
+    const dk = btn?.getAttribute('data-date');
+    if (!dk) return;
+    state.dateFilter = state.dateFilter === dk ? null : dk;
+    applyLocalDateView();
   });
 
   document.querySelectorAll('.seg-tab[data-range]').forEach(btn => {
     btn.addEventListener('click', () => {
       state.range = btn.getAttribute('data-range') || '30d';
       state.dateFilter = null;
-      refreshSnapshot(false);
+      applyLocalDateView();
     });
   });
 
@@ -957,7 +995,11 @@ function bindEvents() {
 
   el('session-search').addEventListener('input', e => {
     state.searchQuery = String(e.target.value || '');
-    renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+    if (state._searchTimer) clearTimeout(state._searchTimer);
+    state._searchTimer = setTimeout(() => {
+      state._searchTimer = null;
+      renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+    }, 75);
   });
 
   el('archive-filter').addEventListener('change', e => {
@@ -1010,6 +1052,15 @@ app.ontoolresult = result => {
     state.payload = result.structuredContent;
     if (state.payload.overview?.dateRange?.range) {
       state.range = state.payload.overview.dateRange.range;
+    }
+    if (state.payload.overview?.dateRange?.dateFilter !== undefined) {
+      state.dateFilter = state.payload.overview.dateRange.dateFilter || null;
+    }
+    if (state.payload.overviewDataset) {
+      state.payload.overview = aggregateFromCompactDataset(state.payload.overviewDataset, {
+        range: state.range,
+        dateFilter: state.dateFilter
+      });
     }
     state.clientError = null;
   }

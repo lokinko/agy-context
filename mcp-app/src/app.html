@@ -96,8 +96,8 @@
       </div>
     </section>
 
-    <!-- Row 2: Daily Dual Chart + Activity Heatmap -->
-    <section class="chart-heatmap-grid">
+    <!-- Rows 2-3 Bento Grid: 2x2 left (Chart+Heatmap / Token+Timing) + Right 2-row-tall Model card -->
+    <section class="analytics-bento-grid">
       <div class="card chart-card">
         <div class="card-hdr">
           <span class="card-title-txt" id="daily-chart-title">📊 近 7 天用量</span>
@@ -133,10 +133,18 @@
           </div>
         </div>
       </div>
-    </section>
 
-    <!-- Row 3: Token Breakdown + Timing Breakdown + Per-Model Consumption -->
-    <section class="stats-3-grid">
+      <div class="card donut-card model-donut-card">
+        <div class="card-hdr">
+          <span class="card-title-txt">🤖 按模型消耗统计</span>
+          <span class="muted-note" id="model-usage-summary">0 个模型</span>
+        </div>
+        <div class="donut-body">
+          <div class="donut-svg-wrap" id="model-donut"></div>
+          <div class="model-legend-scroll" id="model-usage-list"></div>
+        </div>
+      </div>
+
       <div class="card donut-card">
         <div class="card-hdr">
           <span class="card-title-txt">🪙 Token 统计</span>
@@ -155,17 +163,6 @@
         <div class="donut-body">
           <div class="donut-svg-wrap" id="timing-donut"></div>
           <div class="breakdown-cols" id="timing-legend"></div>
-        </div>
-      </div>
-
-      <div class="card donut-card">
-        <div class="card-hdr">
-          <span class="card-title-txt">🤖 按模型消耗统计</span>
-          <span class="muted-note" id="model-usage-summary">0 个模型</span>
-        </div>
-        <div class="donut-body">
-          <div class="donut-svg-wrap" id="model-donut"></div>
-          <div class="model-legend-scroll" id="model-usage-list"></div>
         </div>
       </div>
     </section>
