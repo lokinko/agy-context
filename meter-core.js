@@ -469,7 +469,7 @@
     const retryError = String(lastRetry?.error || '').trim();
     const recoveredAfterRetry = Boolean(!topError && hasUsageTokens(m.usage));
     const error = recoveredAfterRetry ? '' : String(topError || retryError || '').trim();
-    const model = String(m.modelDisplayName || m.responseModel || m.model || options.currentModel || prevContext?.model || '').trim();
+    const model = String(m.responseModel || m.modelDisplayName || m.model || options.currentModel || prevContext?.model || '').trim();
     const modelRaw = String(m.model || m.modelOrAlias?.model || m.responseModel || m.modelDisplayName || options.currentModel || prevContext?.modelRaw || '').trim();
 
     const classification = error ? classifyRequestError(error) : { kind: 'none', serviceLimit: null };
@@ -682,7 +682,11 @@
     const hasExplicitOutput = u.outputTokens !== undefined || row.outputTokens !== undefined || row.output_tokens !== undefined;
     const hasInputCacheFields = Boolean(hasExplicitInput || hasExplicitCache || hasExplicitCacheWrite);
 
-    const model = String(cm.modelDisplayName || cm.responseModel || cm.model || row.model || row.modelId || '').trim();
+    const model = String(
+      cm.responseModel || cm.modelDisplayName || cm.model ||
+      cm.modelOrAlias?.model || cm.modelOrAlias?.alias ||
+      cm.chatStartMetadata?.modelName || row.model || row.modelId || ''
+    ).trim();
     const input = hasExplicitInput ? (Number(u.inputTokens ?? row.inputTokens ?? row.input_tokens) || 0) : 0;
     const cacheWrite = hasExplicitCacheWrite ? (Number(u.cacheCreationInputTokens ?? u.cacheWriteTokens ?? u.cacheWriteInputTokens) || 0) : 0;
     const cached = hasExplicitCache ? (Number(u.cacheReadTokens ?? row.cacheTokens ?? row.cacheReadTokens ?? row.cache_read_tokens) || 0) : 0;
@@ -694,7 +698,8 @@
     const rawStepIdx = row.stepIndices?.[0] ?? row.stepIndex ?? row.step_index;
     const parsedStepIdx = rawStepIdx !== undefined && rawStepIdx !== null && rawStepIdx !== '' ? Number(rawStepIdx) : NaN;
     const stepIndex = Number.isInteger(parsedStepIdx) && parsedStepIdx >= 0 ? parsedStepIdx : null;
-    const callId = row.invocationId || row.callId || `${cascadeId || 'call'}#${stepIndex ?? idxFallback}`;
+    const respId = cm.usage?.responseId || cm.customMetadata?.request_id || cm.responseId || null;
+    const callId = row.invocationId || row.callId || (respId ? `${cascadeId || 'call'}#${respId}` : `${cascadeId || 'call'}#${stepIndex ?? idxFallback}`);
 
     const rawDateSource = row.createdAt || row.created_at || row.timestamp || cm.createdAt || cm.timestamp || row.date || options.fallbackDate || null;
     const timestampMs = parseTimestampMs(rawDateSource);

@@ -838,4 +838,110 @@ describe('meter-collector', () => {
     assert.equal(data.syncedTrajectories[cid].title, 'Remote Training Job');
     assert.equal(data.syncedTrajectories[cid].projectName, 'llm-pretrain');
   });
+
+  it('disambiguates colliding same-step callIds, never skips RUNNING incremental scans, and discovers ls_*.json hubs', async () => {
+    const resolved = resolveLatestAndCalls([
+      {
+        stepIndices: [2],
+        chatModel: { modelDisplayName: 'Gemini 4 Neon (High)', usage: { inputTokens: 100, outputTokens: 20 } }
+      },
+      {
+        stepIndices: [2],
+        chatModel: { modelDisplayName: 'Gemini 4 Neon (High)', usage: { inputTokens: 200, outputTokens: 40 } }
+      }
+    ], cascadeId);
+    assert.equal(resolved.calls.length, 2);
+    assert.equal(resolved.calls[0].callId, `${cascadeId}#2`);
+    assert.equal(resolved.calls[1].callId, `${cascadeId}#2#g1`);
+
+    // discoverLiveDaemonHubs supports ls_*.json and prefers hub_*.json when both are alive
+    const { discoverLiveDaemonHubs } = require('../local-api');
+    const fakeDaemon = path.join(tmpDir, 'daemon-ls');
+    fs.mkdirSync(fakeDaemon, { recursive: true });
+    fs.writeFileSync(path.join(fakeDaemon, 'ls_abc123.json'), JSON.stringify({
+      pid: process.pid,
+      httpsPort: 51111,
+      httpPort: 51112,
+      csrfToken: 'ls-tok'
+    }));
+    const lsOnly = discoverLiveDaemonHubs({ daemonDir: fakeDaemon, isPidAlive: () => true });
+    assert.equal(lsOnly.length, 1);
+    assert.equal(lsOnly[0].kind, 'ls');
+    assert.equal(lsOnly[0].csrfToken, 'ls-tok');
+
+    fs.writeFileSync(path.join(fakeDaemon, 'hub_52000.json'), JSON.stringify({
+      pid: process.pid,
+      httpsPort: 52000,
+      httpPort: 52001,
+      csrfToken: 'hub-tok'
+    }));
+    const both = discoverLiveDaemonHubs({ daemonDir: fakeDaemon, isPidAlive: () => true });
+    assert.equal(both.length, 2);
+    assert.equal(both[0].kind, 'hub');
+    assert.equal(both[0].csrfToken, 'hub-tok');
+
+    // loadTrajectoryStepsAndGm via collect() must NOT return stale unchangedResult for CASCADE_RUN_STATUS_RUNNING
+    const runCid = '99999999-8888-7777-6666-555555555555';
+    let gmOutTokens = 50;
+    let verbosityCalls = 0;
+    const runSrv = http.createServer((req, res) => {
+      if (req.url === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<script>window.__APP_CONFIG__ = {"csrfToken":"run-tok"};</script>');
+        return;
+      }
+      const method = req.url.split('/').pop();
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (method === 'GetCascadeTrajectory') {
+          if (parsed.trajectoryVerbosity === 0) {
+            return res.end(JSON.stringify({
+              status: 'CASCADE_RUN_STATUS_RUNNING',
+              lastModifiedTime: '2026-12-08T10:00:00Z',
+              numTotalSteps: 2,
+              numTotalGeneratorMetadata: 1
+            }));
+          }
+          verbosityCalls++;
+          return res.end(JSON.stringify({
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            lastModifiedTime: '2026-12-08T10:00:00Z',
+            numTotalSteps: 2,
+            numTotalGeneratorMetadata: 1,
+            trajectory: {
+              steps: [
+                { userInput: { userResponse: 'run' }, metadata: { createdAt: '2026-12-08T10:00:00Z' } },
+                { plannerResponse: { response: 'working' }, metadata: { createdAt: '2026-12-08T10:00:00Z' } }
+              ],
+              generatorMetadata: [{
+                invocationId: 'run-gm-1',
+                stepIndices: [1],
+                chatModel: {
+                  modelDisplayName: 'Orchestrator Gemini 4 Neon Extra High',
+                  usage: { inputTokens: 1000, outputTokens: gmOutTokens },
+                  chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 200000 } }
+                }
+              }]
+            }
+          }));
+        }
+        return res.end('{}');
+      });
+    });
+    await new Promise(r => runSrv.listen(0, '127.0.0.1', r));
+    const runOrigin = `http://127.0.0.1:${runSrv.address().port}`;
+    try {
+      const s1 = await collect(runOrigin, runCid, { csrfToken: 'run-tok', stateDir: tmpDir });
+      assert.equal(s1.latest.used, 1050);
+      gmOutTokens = 250;
+      const s2 = await collect(runOrigin, runCid, { csrfToken: 'run-tok', stateDir: tmpDir });
+      assert.equal(s2.latest.used, 1250);
+      assert.equal(verbosityCalls, 2);
+    } finally {
+      await new Promise(r => runSrv.close(r));
+    }
+  });
 });

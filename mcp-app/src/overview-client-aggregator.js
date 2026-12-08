@@ -3,6 +3,8 @@
 const core = require('../../meter-core');
 const { estimateCallCostUsd } = require('./pricing');
 
+const _compactBucketMemo = new WeakMap();
+
 const TOKEN_CATEGORIES = [
   { key: 'system', label: '系统提示词', color: '#6366f1' },
   { key: 'definitions', label: '工具定义', color: '#f59e0b' },
@@ -69,30 +71,70 @@ function computeHeatLevel(val, maxVal) {
 }
 
 function compactDayBucket(b, seenExternalIds) {
+  if (b && typeof b === 'object' && _compactBucketMemo.has(b)) {
+    return _compactBucketMemo.get(b);
+  }
   const modelMap = new Map();
   let thinkingTokens = 0;
   let responseTokens = 0;
+  let totalTokens = 0;
+  let totalInput = 0;
+  let cacheRead = 0;
+  let totalOutput = 0;
+  let callCount = 0;
+  let costUsd = 0;
+  let pricedCalls = 0;
+  let hasExternalCall = false;
+  const callsList = Array.isArray(b?.calls) ? b.calls : [];
 
-  for (const c of Array.isArray(b?.calls) ? b.calls : []) {
+  for (const c of callsList) {
     if (!c) continue;
-    if (c.isExternal && c.callId && seenExternalIds) {
-      seenExternalIds.add(c.callId);
+    const isTuple = Array.isArray(c);
+    const callId = isTuple ? String(c[0] || '') : c.callId;
+    const isExtFlag = isTuple ? Boolean(c[8]) : Boolean(c.isExternal);
+    if (isExtFlag) {
+      hasExternalCall = true;
+      if (callId && seenExternalIds) {
+        if (seenExternalIds.has(callId)) continue;
+        seenExternalIds.add(callId);
+      }
     }
-    const outTok = Math.max(0, Number(c.outputTokens || 0));
-    const thinkTok = Math.max(0, Number(c.thinkingTokens || 0));
-    const respTok = Math.max(0, c.responseTokens != null ? Number(c.responseTokens) : (outTok - thinkTok));
+    const outTok = isTuple ? Math.max(0, Number(c[5] || 0)) : Math.max(0, Number(c.outputTokens || 0));
+    const thinkTok = isTuple ? Math.max(0, Number(c[6] || 0)) : Math.max(0, Number(c.thinkingTokens || 0));
+    const respTok = isTuple
+      ? Math.max(0, outTok - thinkTok)
+      : Math.max(0, c.responseTokens != null ? Number(c.responseTokens) : (outTok - thinkTok));
     thinkingTokens += thinkTok;
     responseTokens += respTok;
 
-    const rawIn = Math.max(0, Number(c.inputTokens ?? c.rawInput ?? 0) || 0);
-    const cw = Math.max(0, Number(c.cacheWriteTokens ?? c.cacheWrite ?? 0) || 0);
-    const cr = Math.max(0, Number(c.cacheReadTokens ?? c.cacheRead ?? c.cached ?? 0) || 0);
-    const callTot = rawIn + cw + cr + outTok;
+    const rawIn = isTuple ? Math.max(0, Number(c[2] || 0)) : Math.max(0, Number(c.inputTokens ?? c.rawInput ?? 0) || 0);
+    const cw = isTuple ? Math.max(0, Number(c[3] || 0)) : Math.max(0, Number(c.cacheWriteTokens ?? c.cacheWrite ?? 0) || 0);
+    const cr = isTuple ? Math.max(0, Number(c[4] || 0)) : Math.max(0, Number(c.cacheReadTokens ?? c.cacheRead ?? c.cached ?? 0) || 0);
+    const callIn = rawIn + cw + cr;
+    const callTot = callIn + outTok;
     if (callTot <= 0) continue;
 
-    const mName = String(c.model || '').trim() || '未知模型';
-    const isExt = c.isExternal === true || Boolean(c.source && c.source !== 'antigravity');
-    const src = c.source ? String(c.source) : null;
+    const rawCost = isTuple ? c[7] : c.costUsd;
+    const isPriced = isTuple
+      ? (rawCost !== null && rawCost !== undefined)
+      : Boolean(c.priced && rawCost !== null && rawCost !== undefined);
+    const costNum = isPriced ? Number(rawCost || 0) : 0;
+
+    totalTokens += callTot;
+    totalInput += callIn;
+    cacheRead += cr;
+    totalOutput += outTok;
+    callCount += 1;
+    if (isPriced) {
+      costUsd += costNum;
+      pricedCalls += 1;
+    }
+
+    const rawModel = isTuple ? c[1] : c.model;
+    const mName = String(rawModel || '').trim() || '未知模型';
+    const rawSource = isTuple ? c[9] : c.source;
+    const isExt = isExtFlag || Boolean(rawSource && rawSource !== 'antigravity');
+    const src = rawSource ? String(rawSource) : null;
     const key = `${mName}|${isExt ? '1' : '0'}|${src || ''}`;
     let mEntry = modelMap.get(key);
     if (!mEntry) {
@@ -117,24 +159,35 @@ function compactDayBucket(b, seenExternalIds) {
     mEntry.outputTokens += outTok;
     mEntry.thinkingTokens += thinkTok;
     mEntry.callCount += 1;
-    if (c.priced && c.costUsd !== null && c.costUsd !== undefined) {
-      mEntry.costUsd += Number(c.costUsd || 0);
+    if (isPriced) {
+      mEntry.costUsd += costNum;
       mEntry.priced = true;
     }
   }
 
-  return {
-    totalTokens: Number(b?.totalTokens || 0),
-    totalInput: Number(b?.totalInput || 0),
-    cacheRead: Number(b?.cacheRead || 0),
-    totalOutput: Number(b?.totalOutput || 0),
-    callCount: Number(b?.callCount || 0),
-    costUsd: Number(b?.costUsd || 0),
-    pricedCalls: Number(b?.pricedCalls || 0),
+  const useComputed = callsList.length > 0;
+  const res = {
+    totalTokens: useComputed ? totalTokens : Number(b?.totalTokens || 0),
+    totalInput: useComputed ? totalInput : Number(b?.totalInput || 0),
+    cacheRead: useComputed ? cacheRead : Number(b?.cacheRead || 0),
+    totalOutput: useComputed ? totalOutput : Number(b?.totalOutput || 0),
+    callCount: useComputed ? callCount : Number(b?.callCount || 0),
+    costUsd: useComputed ? costUsd : Number(b?.costUsd || 0),
+    pricedCalls: useComputed ? pricedCalls : Number(b?.pricedCalls || 0),
     thinkingTokens,
     responseTokens,
-    models: Array.from(modelMap.values())
+    models: Array.from(modelMap.values()),
+    ...(b?.turns !== undefined ? { turns: Number(b.turns || 0) } : {}),
+    ...(b?.steps !== undefined ? { steps: Number(b.steps || 0) } : {}),
+    ...(b?.timing && typeof b.timing === 'object' ? { timing: b.timing } : {}),
+    ...(b?.skills?.counts && Object.keys(b.skills.counts).length ? { skillsCounts: b.skills.counts } : {}),
+    ...(b?.tools?.counts && Object.keys(b.tools.counts).length ? { toolsCounts: b.tools.counts } : {}),
+    ...(b?.commands?.counts && Object.keys(b.commands.counts).length ? { commandsCounts: b.commands.counts } : {})
   };
+  if (b && typeof b === 'object' && !hasExternalCall) {
+    _compactBucketMemo.set(b, res);
+  }
+  return res;
 }
 
 function buildCompactOverviewDataset(mergedRoots = [], options = {}) {
@@ -153,23 +206,29 @@ function buildCompactOverviewDataset(mergedRoots = [], options = {}) {
   const seenExternalIds = new Set();
 
   const roots = list.map(conv => {
-    const convDays = Object.keys(conv.byDay || {});
+    const compactByDay = {};
+    for (const [dk, bucket] of Object.entries(conv.byDay || {})) {
+      compactByDay[dk] = compactDayBucket(bucket, seenExternalIds);
+    }
+
+    const convDays = Object.keys(compactByDay);
     const activeDates = convDays.length ? convDays : (conv.dateKey ? [conv.dateKey] : []);
     for (const dk of activeDates) {
       if (!earliestDate || dk < earliestDate) earliestDate = dk;
       const cell = heatmapMap.get(dk);
       if (cell) {
-        cell.sessions += 1;
-        cell.totalTokens += Number(conv.byDay?.[dk]?.totalTokens || 0);
+        const cb = compactByDay[dk];
+        const hasActivityOnDay = cb
+          ? (cb.totalTokens > 0 || cb.callCount > 0 || (cb.turns || 0) > 0)
+          : (conv.dateKey === dk);
+        if (hasActivityOnDay) {
+          cell.sessions += 1;
+          cell.totalTokens += Number(cb?.totalTokens || 0);
+        }
       }
     }
     if (conv.dateKey && (!earliestDate || conv.dateKey < earliestDate)) {
       earliestDate = conv.dateKey;
-    }
-
-    const compactByDay = {};
-    for (const [dk, bucket] of Object.entries(conv.byDay || {})) {
-      compactByDay[dk] = compactDayBucket(bucket, seenExternalIds);
     }
 
     const compactChildren = (Array.isArray(conv._mergedChildren) ? conv._mergedChildren : []).map(ch => {
@@ -178,7 +237,8 @@ function buildCompactOverviewDataset(mergedRoots = [], options = {}) {
         chByDay[dk] = {
           totalTokens: Number(b?.totalTokens || 0),
           costUsd: Number(b?.costUsd || 0),
-          pricedCalls: Number(b?.pricedCalls || 0)
+          pricedCalls: Number(b?.pricedCalls || 0),
+          ...(b?.steps !== undefined ? { steps: Number(b.steps || 0) } : {})
         };
       }
       return {
@@ -334,9 +394,27 @@ function aggregateFromCompactDataset(dataset, options = {}) {
   const dateFilter = typeof options.dateFilter === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(options.dateFilter)
     ? options.dateFilter
     : null;
+  const rawStart = typeof options.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(options.startDate)
+    ? options.startDate
+    : null;
+  const rawEnd = typeof options.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(options.endDate)
+    ? options.endDate
+    : null;
   const todayKey = options.todayKey || ds.todayKey || core.formatLocalDateKey(Date.now());
   const earliestDate = ds.earliestDate || null;
-  const bounds = getDateWindowBounds(range, todayKey);
+  let customRange = false;
+  let bounds = getDateWindowBounds(range, todayKey);
+  if (!dateFilter && (rawStart || rawEnd)) {
+    let s = rawStart || earliestDate || rawEnd;
+    let e = rawEnd || todayKey;
+    if (s && e && s > e) {
+      const tmp = s;
+      s = e;
+      e = tmp;
+    }
+    bounds = { startDate: s, endDate: e };
+    customRange = true;
+  }
 
   const titleById = new Map(roots.map(c => [c.id, c.title]));
   const scopedConversations = [];
@@ -373,6 +451,7 @@ function aggregateFromCompactDataset(dataset, options = {}) {
   let totalTurns = 0;
   let totalCostUsd = 0;
   let pricedSessions = 0;
+  let pricedExternalCalls = 0;
   let archivedSessions = 0;
   let cacheSessions = 0;
   let cacheTotalIn = 0;
@@ -392,13 +471,20 @@ function aggregateFromCompactDataset(dataset, options = {}) {
       if (isDateInWindow(dk, bounds, dateFilter)) dayKeys.push(dk);
     }
     const convDateMatched = isDateInWindow(conv.dateKey, bounds, dateFilter);
-    if (dayKeys.length === 0 && !convDateMatched) continue;
+    if (byDayEntries.length > 0) {
+      if (dayKeys.length === 0) continue;
+    } else if (!convDateMatched) {
+      continue;
+    }
 
     let convTokens = 0;
     let convCost = 0;
     let convPriced = false;
     let convIn = 0;
     let convRead = 0;
+    let convTurns = 0;
+    let convSteps = 0;
+    const hasDayActivity = dayKeys.length > 0 && dayKeys.some(dk => conv.byDay[dk]?.timing || conv.byDay[dk]?.turns !== undefined);
 
     if (dayKeys.length > 0) {
       for (const dk of dayKeys) {
@@ -429,6 +515,32 @@ function aggregateFromCompactDataset(dataset, options = {}) {
         for (const m of b.models || []) {
           modelGrandTotal += accumulateModelEntry(modelMap, m);
         }
+
+        if (hasDayActivity) {
+          convTurns += Number(b.turns || 0);
+          convSteps += Number(b.steps || 0);
+          if (b.timing && typeof b.timing === 'object') {
+            for (const k of Object.keys(timingSums)) {
+              timingSums[k] += Number(b.timing[k] || 0);
+            }
+          }
+          for (const [k, v] of Object.entries(b.skillsCounts || {})) {
+            skillCounts[k] = (skillCounts[k] || 0) + v;
+            totalSkillLoads += v;
+          }
+          for (const [k, v] of Object.entries(b.toolsCounts || {})) {
+            toolCounts[k] = (toolCounts[k] || 0) + v;
+            totalToolCalls += v;
+          }
+          for (const [k, v] of Object.entries(b.commandsCounts || {})) {
+            commandCounts[k] = (commandCounts[k] || 0) + v;
+            totalCommands += v;
+          }
+        }
+      }
+      if (!hasDayActivity) {
+        convTurns = Number(conv.turns || 0);
+        convSteps = Number(conv.steps || 0);
       }
     } else {
       convTokens = conv.totals?.totalTokens || 0;
@@ -436,10 +548,12 @@ function aggregateFromCompactDataset(dataset, options = {}) {
       convPriced = Boolean(conv.totals?.priced);
       convIn = conv.totals?.totalInput || 0;
       convRead = conv.totals?.cacheRead || 0;
+      convTurns = Number(conv.turns || 0);
+      convSteps = Number(conv.steps || 0);
     }
 
     totalTokens += convTokens;
-    totalTurns += Number(conv.turns || 0);
+    totalTurns += convTurns;
     if (convPriced) {
       totalCostUsd += convCost;
       pricedSessions++;
@@ -501,22 +615,24 @@ function aggregateFromCompactDataset(dataset, options = {}) {
       }
     }
 
-    const tm = conv.timing || {};
-    for (const k of Object.keys(timingSums)) {
-      timingSums[k] += Number(tm[k] || 0);
-    }
+    if (!hasDayActivity) {
+      const tm = conv.timing || {};
+      for (const k of Object.keys(timingSums)) {
+        timingSums[k] += Number(tm[k] || 0);
+      }
 
-    for (const [k, v] of Object.entries(conv.skillsCounts || {})) {
-      skillCounts[k] = (skillCounts[k] || 0) + v;
-      totalSkillLoads += v;
-    }
-    for (const [k, v] of Object.entries(conv.toolsCounts || {})) {
-      toolCounts[k] = (toolCounts[k] || 0) + v;
-      totalToolCalls += v;
-    }
-    for (const [k, v] of Object.entries(conv.commandsCounts || {})) {
-      commandCounts[k] = (commandCounts[k] || 0) + v;
-      totalCommands += v;
+      for (const [k, v] of Object.entries(conv.skillsCounts || {})) {
+        skillCounts[k] = (skillCounts[k] || 0) + v;
+        totalSkillLoads += v;
+      }
+      for (const [k, v] of Object.entries(conv.toolsCounts || {})) {
+        toolCounts[k] = (toolCounts[k] || 0) + v;
+        totalToolCalls += v;
+      }
+      for (const [k, v] of Object.entries(conv.commandsCounts || {})) {
+        commandCounts[k] = (commandCounts[k] || 0) + v;
+        totalCommands += v;
+      }
     }
 
     const pName = conv.projectName || '默认项目';
@@ -531,12 +647,19 @@ function aggregateFromCompactDataset(dataset, options = {}) {
     let subagentCostUsd = 0;
     let subagentPriced = false;
     for (const ch of Array.isArray(conv.children) ? conv.children : []) {
-      const chDayKeys = Object.keys(ch.byDay || {}).filter(dk => isDateInWindow(dk, bounds, dateFilter));
+      const chByDayEntries = Object.keys(ch.byDay || {});
+      const chDayKeys = chByDayEntries.filter(dk => isDateInWindow(dk, bounds, dateFilter));
       const chDateMatched = isDateInWindow(ch.dateKey, bounds, dateFilter);
-      if (chDayKeys.length === 0 && !chDateMatched) continue;
+      if (chByDayEntries.length > 0) {
+        if (chDayKeys.length === 0) continue;
+      } else if (!chDateMatched) {
+        continue;
+      }
       let chTokens = 0;
       let chCost = 0;
       let chPriced = false;
+      let chSteps = 0;
+      const chHasDaySteps = chDayKeys.length > 0 && chDayKeys.some(dk => ch.byDay[dk]?.steps !== undefined);
       if (chDayKeys.length > 0) {
         for (const dk of chDayKeys) {
           const b = ch.byDay[dk];
@@ -545,11 +668,14 @@ function aggregateFromCompactDataset(dataset, options = {}) {
             chCost += b.costUsd;
             chPriced = true;
           }
+          if (chHasDaySteps) chSteps += Number(b.steps || 0);
         }
+        if (!chHasDaySteps) chSteps = ch.steps || 0;
       } else {
         chTokens = ch.totals?.totalTokens || 0;
         chCost = ch.totals?.costUsd || 0;
         chPriced = Boolean(ch.totals?.priced);
+        chSteps = ch.steps || 0;
       }
       subagentTokens += chTokens;
       if (chPriced) {
@@ -562,7 +688,7 @@ function aggregateFromCompactDataset(dataset, options = {}) {
         totalTokens: chTokens,
         costUsd: chPriced ? Number(chCost.toFixed(6)) : null,
         priced: chPriced,
-        steps: ch.steps || 0,
+        steps: chSteps,
         status: ch.status || null,
         lastModifiedTime: ch.lastModifiedTime || '',
         latestContext: ch.latestContext || null
@@ -591,8 +717,8 @@ function aggregateFromCompactDataset(dataset, options = {}) {
       createdTime: conv.createdTime,
       lastModifiedTime: conv.lastModifiedTime,
       dateKey: conv.dateKey,
-      turns: conv.turns,
-      steps: conv.steps,
+      turns: convTurns,
+      steps: convSteps,
       totalTokens: convTokens,
       costUsd: convPriced ? Number(convCost.toFixed(6)) : null,
       priced: convPriced,
@@ -608,7 +734,10 @@ function aggregateFromCompactDataset(dataset, options = {}) {
     if (!isDateInWindow(dk, bounds, dateFilter)) continue;
     modelGrandTotal += accumulateModelEntry(modelMap, { ...ext, callCount: 1 });
     totalTokens += Number(ext.totalTokens || 0);
-    if (ext.priced && ext.costUsd !== null) totalCostUsd += Number(ext.costUsd || 0);
+    if (ext.priced && ext.costUsd !== null) {
+      totalCostUsd += Number(ext.costUsd || 0);
+      pricedExternalCalls++;
+    }
     let dm = dailyMap.get(dk);
     if (!dm) {
       dm = { date: dk, totalTokens: 0, costUsd: 0, pricedCalls: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, callCount: 0 };
@@ -625,11 +754,14 @@ function aggregateFromCompactDataset(dataset, options = {}) {
     }
   }
 
-  // Daily series aligned with range
-  const chartEnd = dateFilter || todayKey;
+  // Daily series aligned with range / customRange / dateFilter
+  const chartEnd = dateFilter || bounds.endDate || todayKey;
   let chartDaysCount = 7;
   if (dateFilter) {
-    chartDaysCount = range === 'today' ? 1 : 7;
+    chartDaysCount = 1;
+  } else if (customRange && bounds.startDate && bounds.endDate) {
+    const spanDays = Math.floor((Date.parse(bounds.endDate + 'T00:00:00Z') - Date.parse(bounds.startDate + 'T00:00:00Z')) / 86400000) + 1;
+    chartDaysCount = Math.max(1, Math.min(60, spanDays));
   } else if (range === 'today') {
     chartDaysCount = 1;
   } else if (range === '7d') {
@@ -750,6 +882,7 @@ function aggregateFromCompactDataset(dataset, options = {}) {
     dateRange: {
       range,
       dateFilter,
+      customRange,
       startDate: dateFilter || bounds.startDate || earliestDate || todayKey,
       endDate: dateFilter || bounds.endDate
     },
@@ -762,7 +895,7 @@ function aggregateFromCompactDataset(dataset, options = {}) {
       localTokens,
       remoteTokens,
       totalTurns,
-      totalCostUsd: pricedSessions > 0 ? Number(totalCostUsd.toFixed(6)) : null,
+      totalCostUsd: (pricedSessions > 0 || pricedExternalCalls > 0) ? Number(totalCostUsd.toFixed(6)) : null,
       localCostUsd: localCostUsd > 0 ? Number(localCostUsd.toFixed(6)) : 0,
       remoteCostUsd: remoteCostUsd > 0 ? Number(remoteCostUsd.toFixed(6)) : 0,
       pricedSessions,
@@ -816,14 +949,152 @@ function aggregateFromCompactDataset(dataset, options = {}) {
   };
 }
 
+const UNGROUPED_PROJECT_NAMES = new Set(['', '默认项目', '未分组']);
+
+function isStandaloneProject(projectName) {
+  return UNGROUPED_PROJECT_NAMES.has(String(projectName || '').trim());
+}
+
+function sortConversationsList(list, sortBy = 'recent') {
+  const arr = Array.isArray(list) ? list.slice() : [];
+  if (sortBy === 'tokens') {
+    arr.sort((a, b) => (b.totalTokens || 0) - (a.totalTokens || 0));
+  } else if (sortBy === 'context') {
+    arr.sort((a, b) => (b.latestContext?.used || 0) - (a.latestContext?.used || 0));
+  } else {
+    arr.sort((a, b) => (Date.parse(b.lastModifiedTime || '') || 0) - (Date.parse(a.lastModifiedTime || '') || 0));
+  }
+  return arr;
+}
+
+/**
+ * Partition conversations into Project / Workspace groups vs. standalone (no-project) sessions.
+ * @param {Array} conversations
+ * @param {{ sortBy?: 'recent'|'tokens'|'context' }} [options]
+ */
+function groupSessionsByProject(conversations = [], options = {}) {
+  const sortBy = options.sortBy || 'recent';
+  const list = Array.isArray(conversations) ? conversations.filter(Boolean) : [];
+  let grandTotalTokens = 0;
+  for (const c of list) {
+    grandTotalTokens += Math.max(0, Number(c.totalTokens || 0));
+  }
+
+  const projectMap = new Map();
+  const standaloneRaw = [];
+
+  for (const c of list) {
+    const rawName = String(c.projectName || '').trim();
+    if (isStandaloneProject(rawName)) {
+      standaloneRaw.push(c);
+      continue;
+    }
+
+    let g = projectMap.get(rawName);
+    if (!g) {
+      g = {
+        name: rawName,
+        count: 0,
+        archivedCount: 0,
+        remoteCount: 0,
+        localCount: 0,
+        subagentCount: 0,
+        turns: 0,
+        steps: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        priced: false,
+        maxContextUsed: 0,
+        lastModifiedTime: '',
+        dateKey: '',
+        latestTitle: '',
+        _latestMs: -1,
+        conversations: []
+      };
+      projectMap.set(rawName, g);
+    }
+
+    g.count += 1;
+    if (c.archived) g.archivedCount += 1;
+    if (c.isRemote) g.remoteCount += 1;
+    else g.localCount += 1;
+    g.subagentCount += Math.max(0, Number(c.subagentCount || 0));
+    g.turns += Math.max(0, Number(c.turns || 0));
+    g.steps += Math.max(0, Number(c.steps || 0));
+    g.totalTokens += Math.max(0, Number(c.totalTokens || 0));
+    if (c.priced && c.costUsd !== null && c.costUsd !== undefined) {
+      g.costUsd += Number(c.costUsd || 0);
+      g.priced = true;
+    }
+    const ctxUsed = Math.max(0, Number(c.latestContext?.used || 0));
+    if (ctxUsed > g.maxContextUsed) g.maxContextUsed = ctxUsed;
+
+    const modMs = Date.parse(c.lastModifiedTime || '') || 0;
+    if (modMs >= g._latestMs) {
+      g._latestMs = modMs;
+      g.lastModifiedTime = c.lastModifiedTime || g.lastModifiedTime;
+      g.dateKey = c.dateKey || g.dateKey;
+      g.latestTitle = c.title || g.latestTitle;
+    }
+
+    g.conversations.push(c);
+  }
+
+  const projects = [];
+  for (const g of projectMap.values()) {
+    const sharePct = grandTotalTokens > 0
+      ? Number(((g.totalTokens / grandTotalTokens) * 100).toFixed(1))
+      : 0;
+    projects.push({
+      name: g.name,
+      count: g.count,
+      archivedCount: g.archivedCount,
+      remoteCount: g.remoteCount,
+      localCount: g.localCount,
+      subagentCount: g.subagentCount,
+      turns: g.turns,
+      steps: g.steps,
+      totalTokens: g.totalTokens,
+      costUsd: g.priced ? Number(g.costUsd.toFixed(6)) : null,
+      priced: g.priced,
+      sharePct,
+      maxContextUsed: g.maxContextUsed,
+      lastModifiedTime: g.lastModifiedTime,
+      dateKey: g.dateKey,
+      latestTitle: g.latestTitle,
+      conversations: sortConversationsList(g.conversations, sortBy)
+    });
+  }
+
+  if (sortBy === 'tokens') {
+    projects.sort((a, b) => (b.totalTokens - a.totalTokens) || (b.count - a.count) || a.name.localeCompare(b.name));
+  } else if (sortBy === 'context') {
+    projects.sort((a, b) => (b.maxContextUsed - a.maxContextUsed) || (b.totalTokens - a.totalTokens) || a.name.localeCompare(b.name));
+  } else {
+    projects.sort((a, b) => ((Date.parse(b.lastModifiedTime || '') || 0) - (Date.parse(a.lastModifiedTime || '') || 0)) || (b.totalTokens - a.totalTokens) || a.name.localeCompare(b.name));
+  }
+
+  const standalone = sortConversationsList(standaloneRaw, sortBy);
+  return {
+    projects,
+    standalone,
+    totalConversations: list.length,
+    grandTotalTokens
+  };
+}
+
 module.exports = {
   TOKEN_CATEGORIES,
   TIMING_CATEGORIES,
+  UNGROUPED_PROJECT_NAMES,
   shiftDateKey,
   getDateWindowBounds,
   isDateInWindow,
   rankCounts,
   computeHeatLevel,
+  isStandaloneProject,
+  sortConversationsList,
+  groupSessionsByProject,
   buildCompactOverviewDataset,
   aggregateFromCompactDataset
 };

@@ -599,7 +599,7 @@ function defaultIsPidAlive(pid) {
 }
 
 /**
- * 扫描本地 ~/.gemini/antigravity/daemon/hub_*.json，返回存活进程对应的回环原点与 CSRF 凭据（按最新修改时间排序）。
+ * 扫描本地 ~/.gemini/antigravity/daemon/{hub,ls}_*.json，返回存活进程对应的回环原点与 CSRF 凭据（hub 优先，按最新修改时间排序）。
  * 测试隔离环境下除非显式提供 daemonDir / homeDir，否则拒绝读取宿主机真实 daemon 目录。
  */
 function discoverLiveDaemonHubs(options = {}) {
@@ -614,7 +614,8 @@ function discoverLiveDaemonHubs(options = {}) {
     if (!fs.existsSync(daemonDir)) return out;
     const files = fs.readdirSync(daemonDir);
     for (const name of files) {
-      if (!/^hub_.*\.json$/i.test(name)) continue;
+      if (!/^(?:hub|ls)_.*\.json$/i.test(name)) continue;
+      const kind = /^hub_/i.test(name) ? 'hub' : 'ls';
       const filePath = path.join(daemonDir, name);
       try {
         const st = fs.statSync(filePath);
@@ -640,13 +641,18 @@ function discoverLiveDaemonHubs(options = {}) {
           httpPort: httpOrigin ? httpPort : null,
           csrfToken,
           pid,
+          kind,
           filePath,
           mtimeMs: Number(st.mtimeMs) || 0
         });
       } catch {}
     }
   } catch {}
-  out.sort((a, b) => (b.mtimeMs - a.mtimeMs) || ((b.httpsPort || 0) - (a.httpsPort || 0)));
+  out.sort((a, b) =>
+    ((b.kind === 'hub' ? 1 : 0) - (a.kind === 'hub' ? 1 : 0)) ||
+    (b.mtimeMs - a.mtimeMs) ||
+    ((b.httpsPort || 0) - (a.httpsPort || 0))
+  );
   return out;
 }
 

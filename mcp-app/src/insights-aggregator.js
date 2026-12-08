@@ -13,6 +13,8 @@ const {
   isDateInWindow,
   rankCounts,
   computeHeatLevel,
+  isStandaloneProject,
+  groupSessionsByProject,
   buildCompactOverviewDataset,
   aggregateFromCompactDataset
 } = require('./overview-client-aggregator');
@@ -74,11 +76,45 @@ function extractPathFromStep(step) {
   return '';
 }
 
-function extractSkillLoadsFromSteps(steps = []) {
+function ensureDayCollector(dayCollector, dk) {
+  let da = dayCollector.get(dk);
+  if (!da) {
+    da = {
+      turns: 0,
+      steps: 0,
+      waitSec: 0,
+      modelCalls: 0,
+      thinkingSec: 0,
+      thinkingBlocks: 0,
+      responseSec: 0,
+      responseBlocks: 0,
+      toolArgsSec: 0,
+      toolArgBlocks: 0,
+      outputTokens: 0,
+      streamingSec: 0,
+      activeIntervals: [],
+      toolExecIntervals: [],
+      skillCounts: {},
+      totalSkillLoads: 0,
+      toolCounts: {},
+      totalToolCalls: 0,
+      commandCounts: {},
+      totalCommands: 0
+    };
+    dayCollector.set(dk, da);
+  }
+  return da;
+}
+
+function extractSkillLoadsFromSteps(steps = [], options = {}) {
   const counts = {};
   let totalLoads = 0;
   let textTokensEstimate = 0;
-  for (const s of Array.isArray(steps) ? steps : []) {
+  const list = Array.isArray(steps) ? steps : [];
+  const dayCollector = options?.dayCollector instanceof Map ? options.dayCollector : null;
+  const stepDateKeys = Array.isArray(options?.stepDateKeys) ? options.stepDateKeys : null;
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
     const p = extractPathFromStep(s);
     const m = p ? p.match(/(?:^|\/)skills\/([^\/]+)\/SKILL\.md$/i) : null;
     const isSkill = Boolean(s?.viewFile?.isSkillFile === true || m);
@@ -87,6 +123,11 @@ function extractSkillLoadsFromSteps(steps = []) {
     if (!skillName) continue;
     counts[skillName] = (counts[skillName] || 0) + 1;
     totalLoads++;
+    if (dayCollector && stepDateKeys && stepDateKeys[i]) {
+      const da = ensureDayCollector(dayCollector, stepDateKeys[i]);
+      da.skillCounts[skillName] = (da.skillCounts[skillName] || 0) + 1;
+      da.totalSkillLoads++;
+    }
     const content = s?.viewFile?.content || s?.viewFile?.text || '';
     if (content) {
       const measured = core.measure(content);
@@ -108,13 +149,15 @@ function getStepGlobalIndex(s, localIdx) {
   return localIdx;
 }
 
-function extractToolCallsFromSteps(steps = []) {
+function extractToolCallsFromSteps(steps = [], options = {}) {
   const counts = {};
   let totalCalls = 0;
   let totalExecSec = 0;
   let hasSubagentCalls = false;
   const intervals = [];
   const genIntervalsByStep = new Map();
+  const dayCollector = options?.dayCollector instanceof Map ? options.dayCollector : null;
+  const stepDateKeys = Array.isArray(options?.stepDateKeys) ? options.stepDateKeys : null;
 
   const list = Array.isArray(steps) ? steps : [];
   for (let i = 0; i < list.length; i++) {
@@ -143,6 +186,12 @@ function extractToolCallsFromSteps(steps = []) {
 
     counts[toolName] = (counts[toolName] || 0) + 1;
     totalCalls++;
+    const dk = dayCollector && stepDateKeys ? stepDateKeys[i] : null;
+    const da = dk ? ensureDayCollector(dayCollector, dk) : null;
+    if (da) {
+      da.toolCounts[toolName] = (da.toolCounts[toolName] || 0) + 1;
+      da.totalToolCalls++;
+    }
 
     if (s.type === 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT' || SUBAGENT_SPAWN_TOOLS.has(toolName)) {
       hasSubagentCalls = true;
@@ -164,7 +213,9 @@ function extractToolCallsFromSteps(steps = []) {
       if (stMs !== null && endMs !== null && endMs > stMs) {
         const dur = Math.min(MAX_STEP_ACTIVE_SEC, (endMs - stMs) / 1000);
         totalExecSec += dur;
-        intervals.push([stMs, stMs + dur * 1000]);
+        const iv = [stMs, stMs + dur * 1000];
+        intervals.push(iv);
+        if (da) da.toolExecIntervals.push(iv);
       }
     }
   }
@@ -302,14 +353,21 @@ function getCommandTextFromStep(s) {
   return '';
 }
 
-function extractCommandsFromSteps(steps = []) {
+function extractCommandsFromSteps(steps = [], options = {}) {
   const counts = {};
   let totalCommands = 0;
+  const list = Array.isArray(steps) ? steps : [];
+  const dayCollector = options?.dayCollector instanceof Map ? options.dayCollector : null;
+  const stepDateKeys = Array.isArray(options?.stepDateKeys) ? options.stepDateKeys : null;
 
-  for (const s of Array.isArray(steps) ? steps : []) {
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
     const raw = getCommandTextFromStep(s);
     if (!raw || typeof raw !== 'string') continue;
 
+    const da = dayCollector && stepDateKeys && stepDateKeys[i]
+      ? ensureDayCollector(dayCollector, stepDateKeys[i])
+      : null;
     const segments = splitShellSegments(raw);
     for (let seg of segments) {
       seg = seg.trim().replace(/^[\(\{\!\s]+/, '');
@@ -336,6 +394,10 @@ function extractCommandsFromSteps(steps = []) {
         if (/^[A-Za-z][A-Za-z0-9._+-]*$/.test(base)) {
           counts[base] = (counts[base] || 0) + 1;
           totalCommands++;
+          if (da) {
+            da.commandCounts[base] = (da.commandCounts[base] || 0) + 1;
+            da.totalCommands++;
+          }
         }
         break;
       }
@@ -650,15 +712,33 @@ function measureMessagePromptWeights(richGm, steps = []) {
   return weights;
 }
 
+function analyzeStepsLite(steps = []) {
+  let userMessages = 0;
+  let firstUserTitle = '';
+  let lastCheckpointIndex = -1;
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    if (!s || typeof s !== 'object') continue;
+    if (s.userInput) {
+      userMessages++;
+      if (!firstUserTitle) {
+        const txt = s.userInput.userResponse || (s.userInput.items || []).map(x => x?.text || '').join(' ');
+        const cleaned = core.sanitizePreviewText(txt, 72);
+        if (cleaned) firstUserTitle = cleaned;
+      }
+    }
+    if (s.checkpoint || s.type === 'CORTEX_STEP_TYPE_CHECKPOINT') {
+      lastCheckpointIndex = i;
+    }
+  }
+  return { userMessages, firstUserTitle, lastCheckpointIndex };
+}
+
 function computeConversationInsights(summary, steps = [], gmRows = [], options = {}) {
   const id = String(options.id || summary?.trajectoryId || '');
   const list = Array.isArray(steps) ? steps : [];
   const rows = Array.isArray(gmRows) ? gmRows : [];
   const fallbackDate = summary?.lastModifiedTime || summary?.createdTime || summary?.trajectoryMetadata?.createdAt || new Date().toISOString();
-
-  const session = core.analyzeSteps(list);
-  const resolved = resolveLatestAndCalls(rows, id, session, { steps: list, fallbackDate });
-  const latest = resolved.latest;
 
   let richGm = null;
   for (let i = rows.length - 1; i >= 0; i--) {
@@ -668,18 +748,46 @@ function computeConversationInsights(summary, steps = [], gmRows = [], options =
       break;
     }
   }
-  const systemSourceModel = richGm?.chatModel || resolved.referenceChatModel || resolved.latestModel;
-  const systemRange = systemSourceModel
-    ? core.measure((systemSourceModel.promptSections || []).map(p => p.content || '').join('\n') || systemSourceModel.systemPrompt || '')
-    : core.empty();
-  const defRange = systemSourceModel ? core.measure(JSON.stringify(systemSourceModel.tools || [])) : core.empty();
-
-  const skillStats = extractSkillLoadsFromSteps(list);
-  const toolStats = extractToolCallsFromSteps(list);
-  const commandStats = extractCommandsFromSteps(list);
 
   let tokenWeights = measureMessagePromptWeights(richGm, list);
+  const session = tokenWeights ? analyzeStepsLite(list) : core.analyzeSteps(list);
+  const resolved = resolveLatestAndCalls(rows, id, session, { steps: list, fallbackDate });
+  const latest = resolved.latest;
+
+  const fallbackDk = core.formatLocalDateKey(fallbackDate) || core.formatLocalDateKey(Date.now());
+  const stepDateKeys = new Array(list.length);
+  let lastKnownDk = null;
+  let firstFoundDk = null;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i]?.metadata || {};
+    const rawTs = m.createdAt || m.startedAt || m.completedAt || null;
+    const dk = rawTs ? core.formatLocalDateKey(rawTs) : null;
+    if (dk) {
+      if (!firstFoundDk) firstFoundDk = dk;
+      lastKnownDk = dk;
+      stepDateKeys[i] = dk;
+    } else {
+      stepDateKeys[i] = lastKnownDk || null;
+    }
+  }
+  const backfillDk = firstFoundDk || fallbackDk;
+  for (let i = 0; i < stepDateKeys.length; i++) {
+    if (!stepDateKeys[i]) stepDateKeys[i] = backfillDk;
+  }
+
+  const dayActMap = new Map();
+  const dayOpts = { stepDateKeys, dayCollector: dayActMap };
+  const skillStats = extractSkillLoadsFromSteps(list, dayOpts);
+  const toolStats = extractToolCallsFromSteps(list, dayOpts);
+  const commandStats = extractCommandsFromSteps(list, dayOpts);
+
   if (!tokenWeights) {
+    const systemSourceModel = richGm?.chatModel || resolved.referenceChatModel || resolved.latestModel;
+    const systemRange = systemSourceModel
+      ? core.measure((systemSourceModel.promptSections || []).map(p => p.content || '').join('\n') || systemSourceModel.systemPrompt || '')
+      : core.empty();
+    const defRange = systemSourceModel ? core.measure(JSON.stringify(systemSourceModel.tools || [])) : core.empty();
+
     // Fallback heuristic breakdown when messagePrompts are unavailable
     let injectedTextTokens = midTokNum(session.groups.summaries);
     for (const s of list) {
@@ -707,7 +815,7 @@ function computeConversationInsights(summary, steps = [], gmRows = [], options =
     };
   }
 
-  // Timing breakdown across gmRows and steps
+  // Timing breakdown across gmRows and steps + per-day bucketing
   const stepByIdx = buildStepIndexMap(list);
   let waitSec = 0;
   let thinkingSec = 0;
@@ -718,32 +826,70 @@ function computeConversationInsights(summary, steps = [], gmRows = [], options =
   let toolArgBlocks = 0;
   let totalOutputTokens = 0;
   let totalStreamingSec = 0;
+  const activeIntervals = [];
 
-  for (const s of list) {
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    const da = ensureDayCollector(dayActMap, stepDateKeys[i] || fallbackDk);
+    da.steps += 1;
+    if (s?.userInput) da.turns += 1;
     if (s?.plannerResponse) {
-      if (s.plannerResponse.thinking) thinkingBlocks++;
-      if (s.plannerResponse.modifiedResponse || s.plannerResponse.response) responseBlocks++;
+      if (s.plannerResponse.thinking) {
+        thinkingBlocks++;
+        da.thinkingBlocks++;
+      }
+      if (s.plannerResponse.modifiedResponse || s.plannerResponse.response) {
+        responseBlocks++;
+        da.responseBlocks++;
+      }
       if (Array.isArray(s.plannerResponse.toolCalls) && s.plannerResponse.toolCalls.length > 0) {
         toolArgBlocks += s.plannerResponse.toolCalls.length;
+        da.toolArgBlocks += s.plannerResponse.toolCalls.length;
+      }
+    }
+    const m = s?.metadata || {};
+    const toolName = m.toolCall?.name ? String(m.toolCall.name).trim() : (STEP_TYPE_TOOL_MAP[s.type] || '');
+    if (!(toolName && PASSIVE_WAIT_TOOLS.has(toolName))) {
+      const st = core.parseTimestampMs(m.startedAt) ?? core.parseTimestampMs(m.createdAt);
+      const ed = core.parseTimestampMs(m.completedAt) ?? core.parseTimestampMs(m.finishedGeneratingAt);
+      if (st !== null && ed !== null && ed > st) {
+        const boundedEnd = Math.min(ed, st + MAX_STEP_ACTIVE_SEC * 1000);
+        const iv = [st, boundedEnd];
+        activeIntervals.push(iv);
+        da.activeIntervals.push(iv);
       }
     }
   }
 
-  for (const g of rows) {
+  for (let gi = 0; gi < rows.length; gi++) {
+    const g = rows[gi];
     const cm = g?.chatModel || {};
+    const indices = Array.isArray(g?.stepIndices) ? g.stepIndices : (g?.stepIndex != null ? [g.stepIndex] : []);
+    const primaryIdx = indices.length ? Number(indices[0]) : null;
+    const gDk = resolved.calls[gi]?.dateKey ||
+      (Number.isInteger(primaryIdx) && primaryIdx >= 0 ? stepDateKeys[primaryIdx] : null) ||
+      core.formatLocalDateKey(g?.createdAt) ||
+      fallbackDk;
+    const gDa = ensureDayCollector(dayActMap, gDk);
+    gDa.modelCalls += 1;
+
     const ttft = core.parseDurationSec(cm.timeToFirstToken);
     const sSec = core.parseDurationSec(cm.streamingDuration);
-    if (ttft !== null) waitSec += ttft;
+    if (ttft !== null) {
+      waitSec += ttft;
+      gDa.waitSec += ttft;
+    }
 
     const u = cm.usage || (Array.isArray(cm.retryInfos) && cm.retryInfos.length ? cm.retryInfos[cm.retryInfos.length - 1]?.usage : null) || {};
     const outTok = Number(u.outputTokens || 0) || 0;
     const thinkTok = Number(u.thinkingOutputTokens || 0) || 0;
     const respTok = Number(u.responseOutputTokens ?? Math.max(0, outTok - thinkTok)) || 0;
     totalOutputTokens += outTok;
+    gDa.outputTokens += outTok;
 
     if (sSec !== null && sSec > 0) {
       totalStreamingSec += sSec;
-      const indices = Array.isArray(g.stepIndices) ? g.stepIndices : (g.stepIndex != null ? [g.stepIndex] : []);
+      gDa.streamingSec += sSec;
       const genIntervals = [];
       let gmToolCalls = 0;
       let toolArgsMeasureTok = 0;
@@ -765,46 +911,41 @@ function computeConversationInsights(summary, steps = [], gmRows = [], options =
       }
 
       const realToolArgsSec = genIntervals.length ? core.mergeTimeIntervals(genIntervals) : 0;
+      let dArgs = 0;
+      let dThink = 0;
+      let dResp = 0;
       if (realToolArgsSec > 0) {
-        const boundedArgsSec = Math.min(sSec, realToolArgsSec);
-        toolArgsSec += boundedArgsSec;
-        const remStreamSec = Math.max(0, sSec - boundedArgsSec);
+        dArgs = Math.min(sSec, realToolArgsSec);
+        const remStreamSec = Math.max(0, sSec - dArgs);
         const textDenom = thinkTok + respTok;
         if (textDenom > 0) {
-          thinkingSec += remStreamSec * (thinkTok / textDenom);
-          responseSec += remStreamSec * (respTok / textDenom);
+          dThink = remStreamSec * (thinkTok / textDenom);
+          dResp = remStreamSec * (respTok / textDenom);
         } else if (remStreamSec > 0) {
-          responseSec += remStreamSec;
+          dResp = remStreamSec;
         }
       } else {
         const toolArgWeight = toolArgsMeasureTok > 0 ? toolArgsMeasureTok : (gmToolCalls > 0 ? gmToolCalls * 40 : 0);
         const denom = thinkTok + respTok + toolArgWeight;
         if (denom > 0) {
-          thinkingSec += sSec * (thinkTok / denom);
-          responseSec += sSec * (respTok / denom);
-          toolArgsSec += sSec * (toolArgWeight / denom);
+          dThink = sSec * (thinkTok / denom);
+          dResp = sSec * (respTok / denom);
+          dArgs = sSec * (toolArgWeight / denom);
         } else if (gmToolCalls > 0) {
-          toolArgsSec += sSec;
+          dArgs = sSec;
         } else {
-          responseSec += sSec;
+          dResp = sSec;
         }
       }
+      toolArgsSec += dArgs;
+      thinkingSec += dThink;
+      responseSec += dResp;
+      gDa.toolArgsSec += dArgs;
+      gDa.thinkingSec += dThink;
+      gDa.responseSec += dResp;
     }
   }
 
-  // Active wall intervals (excluding passive wait tools & bounded per step to <= 600s)
-  const activeIntervals = [];
-  for (const s of list) {
-    const m = s?.metadata || {};
-    const toolName = m.toolCall?.name ? String(m.toolCall.name).trim() : (STEP_TYPE_TOOL_MAP[s.type] || '');
-    if (toolName && PASSIVE_WAIT_TOOLS.has(toolName)) continue;
-    const st = core.parseTimestampMs(m.startedAt) ?? core.parseTimestampMs(m.createdAt);
-    const ed = core.parseTimestampMs(m.completedAt) ?? core.parseTimestampMs(m.finishedGeneratingAt);
-    if (st !== null && ed !== null && ed > st) {
-      const boundedEnd = Math.min(ed, st + MAX_STEP_ACTIVE_SEC * 1000);
-      activeIntervals.push([st, boundedEnd]);
-    }
-  }
   const mergedWall = core.mergeTimeIntervals(activeIntervals);
   const effectiveToolExecSec = toolStats.mergedExecSec;
   const measuredSum = waitSec + thinkingSec + responseSec + toolArgsSec + effectiveToolExecSec;
@@ -880,6 +1021,61 @@ function computeConversationInsights(summary, steps = [], gmRows = [], options =
     });
   }
 
+  // Attach strictly day-scoped turns, steps, timing, skills, tools, and commands onto byDay buckets
+  if (Object.keys(byDay).length > 0) {
+    for (const [dk, da] of dayActMap.entries()) {
+      if (!byDay[dk] && (da.turns > 0 || da.totalToolCalls > 0 || da.modelCalls > 0)) {
+        byDay[dk] = {
+          totalTokens: 0,
+          totalInput: 0,
+          uncachedInput: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalOutput: 0,
+          callCount: 0,
+          costUsd: 0,
+          pricedCalls: 0,
+          calls: []
+        };
+      }
+    }
+    const dayKeysSorted = Object.keys(byDay).sort();
+    const reportedSteps = Number(summary?.stepCount ?? list.length);
+    const sumDaySteps = dayKeysSorted.reduce((acc, k) => acc + (dayActMap.get(k)?.steps || 0), 0);
+    if (reportedSteps > sumDaySteps && dayKeysSorted.length > 0) {
+      ensureDayCollector(dayActMap, dayKeysSorted[dayKeysSorted.length - 1]).steps += (reportedSteps - sumDaySteps);
+    }
+    for (const dk of dayKeysSorted) {
+      const da = ensureDayCollector(dayActMap, dk);
+      const dayToolExecSec = Number(core.mergeTimeIntervals(da.toolExecIntervals).toFixed(2));
+      const dayMergedWall = core.mergeTimeIntervals(da.activeIntervals);
+      const dayMeasuredSum = da.waitSec + da.thinkingSec + da.responseSec + da.toolArgsSec + dayToolExecSec;
+      const dayActiveDur = Math.max(dayMeasuredSum, dayMergedWall);
+      const dayOtherSec = Math.max(0, dayActiveDur - dayMeasuredSum);
+      byDay[dk].turns = da.turns;
+      byDay[dk].steps = da.steps;
+      byDay[dk].timing = {
+        waitSec: Number(da.waitSec.toFixed(2)),
+        modelCalls: da.modelCalls,
+        thinkingSec: Number(da.thinkingSec.toFixed(2)),
+        thinkingBlocks: da.thinkingBlocks,
+        responseSec: Number(da.responseSec.toFixed(2)),
+        responseBlocks: da.responseBlocks,
+        toolArgsSec: Number(da.toolArgsSec.toFixed(2)),
+        toolArgBlocks: da.toolArgBlocks,
+        toolExecSec: dayToolExecSec,
+        toolExecCount: da.totalToolCalls,
+        otherSec: Number(dayOtherSec.toFixed(2)),
+        activeDurationSec: Number(dayActiveDur.toFixed(2)),
+        outputTokens: da.outputTokens,
+        streamingSec: Number(da.streamingSec.toFixed(2))
+      };
+      byDay[dk].skills = { counts: da.skillCounts, totalLoads: da.totalSkillLoads };
+      byDay[dk].tools = { counts: da.toolCounts, totalCalls: da.totalToolCalls, mergedExecSec: dayToolExecSec };
+      byDay[dk].commands = { counts: da.commandCounts, totalCommands: da.totalCommands };
+    }
+  }
+
   const sessionTotals = core.summarizeSessionTotals(enrichedCalls);
   const sessionCache = core.summarizeCacheReadStats(resolved.calls);
   const title = resolveConversationTitle(summary, session, id);
@@ -909,6 +1105,7 @@ function computeConversationInsights(summary, steps = [], gmRows = [], options =
     sideQuestionCascadeIds: Array.isArray(summary?.annotations?.sideQuestionCascadeIds)
       ? summary.annotations.sideQuestionCascadeIds.filter(Boolean)
       : [],
+    planExecute: Boolean(summary?.annotations?.planExecute),
     projectName: detectProjectName(summary, list),
     archived: Boolean(summary?.annotations?.archived),
     status: summary?.status || null,
@@ -1032,6 +1229,47 @@ function mergeSingleDayBucket(targetByDay, dk, srcBucket) {
       if (c?.callId) seen.add(c.callId);
       b.calls.push(c);
     }
+  }
+  if (srcBucket.turns !== undefined) {
+    b.turns = (b.turns || 0) + Number(srcBucket.turns || 0);
+  }
+  if (srcBucket.steps !== undefined) {
+    b.steps = (b.steps || 0) + Number(srcBucket.steps || 0);
+  }
+  if (srcBucket.timing && typeof srcBucket.timing === 'object') {
+    if (!b.timing) {
+      b.timing = {
+        waitSec: 0, modelCalls: 0,
+        thinkingSec: 0, thinkingBlocks: 0,
+        responseSec: 0, responseBlocks: 0,
+        toolArgsSec: 0, toolArgBlocks: 0,
+        toolExecSec: 0, toolExecCount: 0,
+        otherSec: 0, activeDurationSec: 0,
+        outputTokens: 0, streamingSec: 0
+      };
+    }
+    for (const k of Object.keys(b.timing)) {
+      b.timing[k] += Number(srcBucket.timing[k] || 0);
+    }
+    for (const k of ['waitSec', 'thinkingSec', 'responseSec', 'toolArgsSec', 'toolExecSec', 'otherSec', 'activeDurationSec', 'streamingSec']) {
+      b.timing[k] = Number(b.timing[k].toFixed(2));
+    }
+  }
+  if (srcBucket.skills && typeof srcBucket.skills === 'object') {
+    if (!b.skills) b.skills = { counts: {}, totalLoads: 0 };
+    mergeCountsMap(b.skills.counts, srcBucket.skills.counts);
+    b.skills.totalLoads += Number(srcBucket.skills.totalLoads || 0);
+  }
+  if (srcBucket.tools && typeof srcBucket.tools === 'object') {
+    if (!b.tools) b.tools = { counts: {}, totalCalls: 0, mergedExecSec: 0 };
+    mergeCountsMap(b.tools.counts, srcBucket.tools.counts);
+    b.tools.totalCalls += Number(srcBucket.tools.totalCalls || 0);
+    b.tools.mergedExecSec = Number(((b.tools.mergedExecSec || 0) + Number(srcBucket.tools.mergedExecSec || 0)).toFixed(2));
+  }
+  if (srcBucket.commands && typeof srcBucket.commands === 'object') {
+    if (!b.commands) b.commands = { counts: {}, totalCommands: 0 };
+    mergeCountsMap(b.commands.counts, srcBucket.commands.counts);
+    b.commands.totalCommands += Number(srcBucket.commands.totalCommands || 0);
   }
 }
 
@@ -1275,6 +1513,8 @@ module.exports = {
   buildConversationSearchText,
   mergeSubagentsIntoRootRecords,
   computeConversationInsights,
+  isStandaloneProject,
+  groupSessionsByProject,
   buildCompactOverviewDataset,
   aggregateFromCompactDataset,
   buildOverviewAndDataset,

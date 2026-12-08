@@ -17,24 +17,43 @@ import glob, json, os, re, sqlite3
 
 ag = os.path.expanduser('~/.gemini/antigravity')
 hubs = []
-for p in glob.glob(os.path.join(ag, 'daemon', 'hub_*.json')):
-    try:
-        st = os.stat(p)
-        with open(p, 'r', encoding='utf-8') as f:
-            d = json.load(f)
-        pid = int(d.get('pid') or 0)
-        port = int(d.get('httpPort') or d.get('http_port') or 0)
-        tok = str(d.get('csrfToken') or d.get('csrf_token') or '').strip()
-        if pid <= 0 or port <= 0 or not tok:
-            continue
+seen_hubs = set()
+for pat in ('hub_*.json', 'ls_*.json'):
+    for p in glob.glob(os.path.join(ag, 'daemon', pat)):
         try:
-            os.kill(pid, 0)
+            st = os.stat(p)
+            with open(p, 'r', encoding='utf-8') as f:
+                d = json.load(f)
+            pid = int(d.get('pid') or 0)
+            http_port = int(d.get('httpPort') or d.get('http_port') or 0)
+            https_port = int(d.get('httpsPort') or d.get('https_port') or 0)
+            tok = str(d.get('csrfToken') or d.get('csrf_token') or '').strip()
+            if pid <= 0 or (http_port <= 0 and https_port <= 0) or not tok:
+                continue
+            try:
+                os.kill(pid, 0)
+            except Exception:
+                continue
+            hkey = (pid, http_port, https_port)
+            if hkey in seen_hubs:
+                continue
+            seen_hubs.add(hkey)
+            bn = os.path.basename(p)
+            kind = 'hub' if bn.startswith('hub_') else 'ls'
+            entry = {
+                'pid': pid,
+                'csrfToken': tok,
+                'kind': kind,
+                'mtimeMs': st.st_mtime * 1000.0
+            }
+            if http_port > 0:
+                entry['httpPort'] = http_port
+            if https_port > 0:
+                entry['httpsPort'] = https_port
+            hubs.append(entry)
         except Exception:
-            continue
-        hubs.append({'pid': pid, 'httpPort': port, 'csrfToken': tok, 'mtimeMs': st.st_mtime * 1000.0})
-    except Exception:
-        pass
-hubs.sort(key=lambda x: x.get('mtimeMs', 0), reverse=True)
+            pass
+hubs.sort(key=lambda x: (1 if x.get('kind') == 'hub' else 0, x.get('mtimeMs', 0)), reverse=True)
 
 ann = {}
 for p in glob.glob(os.path.join(ag, 'annotations', '*.pbtxt')):
@@ -52,8 +71,21 @@ for p in glob.glob(os.path.join(ag, 'annotations', '*.pbtxt')):
                 title = json.loads('"' + m.group(1) + '"').strip()
             except Exception:
                 title = m.group(1).strip()
-        if archived or title:
-            ann[cid] = {'archived': archived, 'title': title}
+        side_qs = []
+        seen_sq = set()
+        for sqm in re.finditer(r'(?:^|\\s)side_question_cascade_ids\\s*:\\s*"([a-fA-F0-9-]{36})"', txt):
+            sq = sqm.group(1).strip()
+            if sq not in seen_sq:
+                seen_sq.add(sq)
+                side_qs.append(sq)
+        plan_exec = bool(re.search(r'(?:^|\\s)plan_execute\\s*:\\s*true\\b', txt))
+        if archived or title or side_qs or plan_exec:
+            item = {'archived': archived, 'title': title}
+            if side_qs:
+                item['sideQuestionCascadeIds'] = side_qs
+            if plan_exec:
+                item['planExecute'] = True
+            ann[cid] = item
     except Exception:
         pass
 
@@ -111,10 +143,22 @@ for pat in ('*.db', '*.pb'):
         prev = disk_by_id.get(cid)
         if prev and prev.get('_isDb') and not is_db:
             continue
+        mtime_ms = int(st.st_mtime * 1000)
+        disk_size = int(st.st_size)
+        if is_db:
+            wal_p = p + '-wal'
+            if os.path.exists(wal_p):
+                try:
+                    wal_st = os.stat(wal_p)
+                    if wal_st.st_size > 0:
+                        mtime_ms = max(mtime_ms, int(wal_st.st_mtime * 1000))
+                        disk_size += int(wal_st.st_size)
+                except Exception:
+                    pass
         disk_by_id[cid] = {
             'id': cid,
-            'diskMtimeMs': int(st.st_mtime * 1000),
-            'diskSize': int(st.st_size),
+            'diskMtimeMs': mtime_ms,
+            'diskSize': disk_size,
             'annotation': ann.get(cid),
             'sqliteMeta': sq.get(cid),
             '_isDb': is_db
@@ -313,9 +357,10 @@ async function openSshPortForward(host, remotePort, options = {}) {
       throw new Error(`SSH 隧道建立失败 (${safeHost}, code ${exitCode}): ${stderr.trim().slice(0, 160)}`);
     }
     if (await tryTcpConnect(localPort)) {
+      const proto = options.protocol === 'https' ? 'https' : 'http';
       return {
         localPort,
-        origin: `http://127.0.0.1:${localPort}`,
+        origin: `${proto}://127.0.0.1:${localPort}`,
         close
       };
     }

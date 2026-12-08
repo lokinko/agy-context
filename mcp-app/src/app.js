@@ -1,7 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 const core = require('../../meter-core.js');
 const { formatCurrency } = require('./pricing.js');
-const { aggregateFromCompactDataset } = require('./overview-client-aggregator.js');
+const { aggregateFromCompactDataset, groupSessionsByProject, isStandaloneProject, sortConversationsList } = require('./overview-client-aggregator.js');
 
 const RANK_COLORS = ['#ec4899', '#f59e0b', '#10b981', '#3b82f6', '#a855f7', '#06b6d4', '#22c55e', '#f43f5e'];
 const MODEL_COLORS = ['#10b981', '#3b82f6', '#a855f7', '#f59e0b', '#06b6d4', '#ec4899'];
@@ -10,6 +10,8 @@ const state = {
   payload: null,
   range: '30d',
   dateFilter: null,
+  customStartDate: null,
+  customEndDate: null,
   heatmapMode: 'tokens',
   searchQuery: '',
   sourceFilter: 'all',
@@ -146,7 +148,7 @@ function findSearchSnippet(searchText, terms, maxLen = 76) {
   return `${start > 0 ? '…' : ''}${clean.slice(start, end)}${end < clean.length ? '…' : ''}`;
 }
 
-function renderDailyDualChart(series, settings) {
+function renderDailyDualChart(series, settings, dateRange = null) {
   const wrap = el('daily-chart-wrap');
   const titleEl = el('daily-chart-title');
   const metaEl = el('daily-chart-meta');
@@ -154,7 +156,13 @@ function renderDailyDualChart(series, settings) {
 
   const rows = Array.isArray(series) ? series : [];
   if (titleEl) {
-    titleEl.textContent = rows.length <= 1 ? '📊 今日用量' : `📊 近 ${rows.length} 天用量`;
+    if (dateRange?.dateFilter) {
+      titleEl.textContent = `📊 ${dateRange.dateFilter} 用量`;
+    } else if (dateRange?.customRange && dateRange?.startDate && dateRange?.endDate) {
+      titleEl.textContent = `📊 ${dateRange.startDate.slice(5)} → ${dateRange.endDate.slice(5)} 用量`;
+    } else {
+      titleEl.textContent = rows.length <= 1 ? '📊 今日用量' : `📊 近 ${rows.length} 天用量`;
+    }
   }
   const totalTok = rows.reduce((s, r) => s + Number(r.totalTokens || 0), 0);
   if (metaEl) {
@@ -205,7 +213,7 @@ function renderDailyDualChart(series, settings) {
     const costH = costDisp > 0 ? Math.max(3, (costDisp / maxCostDisp) * plotH) : 0;
     const dateTitle = `${r.date}: ${core.formatTokens(r.totalTokens)} (${r.callCount || 0}次) · ${formatCurrency(r.costUsd, settings)}`;
     const groupOpen = `<g class="chart-day-grp" data-date="${escapeHtml(r.date || '')}" style="cursor:pointer">`;
-    const hitRect = `<rect x="${(padL + step * idx).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent"><title>${escapeHtml(dateTitle)}</title></rect>`;
+    const hitRect = `<rect x="${(padL + step * idx).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent" pointer-events="all"><title>${escapeHtml(dateTitle)}</title></rect>`;
 
     const items = [groupOpen, hitRect];
     if (tokH > 0) {
@@ -334,6 +342,15 @@ function renderModelUsage(models, settings) {
   }).join('');
 }
 
+function isDateCellSelected(dk) {
+  if (!dk) return false;
+  if (state.dateFilter) return state.dateFilter === dk;
+  if (state.customStartDate && state.customEndDate) {
+    return dk >= state.customStartDate && dk <= state.customEndDate;
+  }
+  return false;
+}
+
 function renderHeatmap(cells) {
   const wrap = el('heatmap-wrap');
   const btnSess = el('hm-mode-sessions');
@@ -357,7 +374,7 @@ function renderHeatmap(cells) {
   if (state._heatmapRenderKey === renderKey && wrap.querySelector('.hm-body')) {
     wrap.querySelectorAll('.hm-cell[data-date]').forEach(btn => {
       const dk = btn.getAttribute('data-date');
-      btn.classList.toggle('selected', state.dateFilter === dk);
+      btn.classList.toggle('selected', isDateCellSelected(dk));
     });
     return;
   }
@@ -382,7 +399,7 @@ function renderHeatmap(cells) {
   const weekColsHtml = weeks.map(w => {
     const cellsHtml = w.map(c => {
       const lv = state.heatmapMode === 'sessions' ? c.levelSessions : c.levelTokens;
-      const isSelected = state.dateFilter === c.date ? ' selected' : '';
+      const isSelected = isDateCellSelected(c.date) ? ' selected' : '';
       const tip = `${c.date}: ${c.sessions} 会话 · ${core.formatTokens(c.totalTokens || 0)}`;
       return `<button type="button" class="hm-cell lv-${lv}${isSelected}" data-date="${c.date}" title="${escapeHtml(tip)}"></button>`;
     }).join('');
@@ -425,10 +442,157 @@ function renderRankList(containerEl, metaEl, data, unitText, emptyText) {
   }).join('');
 }
 
+function matchesSessionSearch(c, terms) {
+  if (!terms || !terms.length) return true;
+  const subNames = Array.isArray(c.subagents) ? c.subagents.map(s => s.title).join(' ') : '';
+  const srcTag = c.isRemote ? `remote ssh 远端 ${c.remoteHost || ''}` : 'local 本机';
+  const hay = `${c.title || ''} ${subNames} ${c.parentTitle || ''} ${c.projectName || ''} ${srcTag} ${c.lastMessage || ''} ${c.searchText || ''} ${c.id || ''}`.toLowerCase();
+  return terms.every(t => hay.includes(t));
+}
+
+function createSessionCard(c, settings, terms = []) {
+  const ctx = c.latestContext;
+  const budget = settings?.customBudget || ctx?.budget || null;
+  const used = ctx?.used ?? null;
+  const pct = (used !== null && budget > 0) ? Math.min(100, (used / budget) * 100) : (ctx?.percent ?? 0);
+  const ringColor = pct >= 85 ? 'var(--crit)' : (pct >= 65 ? 'var(--warn)' : '#10b981');
+  const r = 22;
+  const circ = 2 * Math.PI * r;
+  const dashOffset = circ * (1 - Math.max(0, Math.min(100, pct)) / 100);
+
+  const card = document.createElement('button');
+  card.type = 'button';
+  card.className = `session-card${c.isRemote ? ' is-remote' : ''}`;
+  let subBadge = '';
+  if (c.subagentCount > 0) {
+    subBadge = `<span class="sc-sub-badge" title="已合并 ${c.subagentCount} 个 Swarm / 子代理会话（合计 ${escapeHtml(core.formatTokens(c.subagentTokens || 0))}）">含 ${c.subagentCount} 个子代理</span>`;
+  } else if (c.isSubagent) {
+    subBadge = `<span class="sc-sub-badge" title="${escapeHtml(c.parentTitle ? `所属会话: ${c.parentTitle}` : '子代理会话')}">子代理</span>`;
+  }
+  const remoteBadge = c.isRemote
+    ? `<span class="sc-remote-badge" title="SSH Remote: ${escapeHtml(c.remoteHost || 'SSH Remote')}">Remote · ${escapeHtml(c.remoteHost || 'SSH')}</span>`
+    : '';
+  const ledgerBadge = c.fromLedger
+    ? `<span class="sc-ledger-badge" title="源自本机 usage-ledger.json 统一账本">账本</span>`
+    : '';
+  const archBadge = c.archived ? '<span class="sc-arch-badge">已归档</span>' : '';
+  const projBadge = isStandaloneProject(c.projectName)
+    ? '<span class="sc-proj sc-proj-none">无项目</span>'
+    : `<span class="sc-proj">${escapeHtml(c.projectName)}</span>`;
+  const titleHtml = terms.length ? highlightText(c.title, terms) : escapeHtml(c.title);
+  let previewHtml = c.lastMessage ? `最后消息 ${escapeHtml(c.lastMessage)}` : '暂无消息预览';
+  if (terms.length) {
+    const lastLower = String(c.lastMessage || '').toLowerCase();
+    if (c.lastMessage && terms.some(t => lastLower.includes(t))) {
+      previewHtml = `最后消息 ${highlightText(c.lastMessage, terms)}`;
+    } else {
+      const snippet = findSearchSnippet(c.searchText, terms);
+      if (snippet) {
+        previewHtml = `匹配内容 ${highlightText(snippet, terms)}`;
+      }
+    }
+  }
+  card.innerHTML = `
+    <div class="sc-top">
+      <span class="sc-title" title="${escapeHtml(c.title)}">${titleHtml}</span>
+      <span class="sc-time">${escapeHtml(formatRelativeTime(c.lastModifiedTime))}<br/>${escapeHtml(c.dateKey || '')}</span>
+    </div>
+    <div class="sc-meta-row">
+      ${projBadge}
+      ${remoteBadge}
+      ${ledgerBadge}
+      ${archBadge}
+      ${subBadge}
+    </div>
+    <div class="sc-mid">
+      <div class="sc-ring-wrap">
+        <svg viewBox="0 0 56 56" width="56" height="56">
+          <circle cx="28" cy="28" r="${r}" fill="none" stroke="var(--track)" stroke-width="5" />
+          <circle cx="28" cy="28" r="${r}" fill="none" stroke="${ringColor}" stroke-width="5"
+            stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}"
+            stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 28 28)" />
+          <text x="28" y="26" text-anchor="middle" fill="var(--fg)" font-size="9.5" font-weight="700">${escapeHtml(used != null ? core.formatTokens(used) : '—')}</text>
+          <text x="28" y="37" text-anchor="middle" fill="var(--muted)" font-size="8.5">${pct > 0 ? pct.toFixed(1) + '%' : '—'}</text>
+        </svg>
+      </div>
+      <div class="sc-stats">
+        <div class="sc-stat-row"><span class="k">轮次</span><span class="v">${c.turns || 0} 轮 ${c.steps || 0} 步</span></div>
+        <div class="sc-stat-row"><span class="k">Token 总用量</span><span class="v">${escapeHtml(core.formatTokens(c.totalTokens || 0))}</span></div>
+        <div class="sc-stat-row"><span class="k">总预估费用</span><span class="v">${escapeHtml(c.priced ? formatCurrency(c.costUsd, settings) : '—')}</span></div>
+      </div>
+    </div>
+    <div class="sc-last-msg">${previewHtml}</div>
+  `;
+  card.addEventListener('click', () => openSessionDetail(c.id, c.title, c));
+  return card;
+}
+
+function createProjectCard(p, settings) {
+  const pct = Math.max(0, Math.min(100, Number(p.sharePct || 0)));
+  const r = 22;
+  const circ = 2 * Math.PI * r;
+  const dashOffset = circ * (1 - pct / 100);
+
+  const card = document.createElement('button');
+  card.type = 'button';
+  card.className = `session-card project-card${p.remoteCount > 0 && p.localCount === 0 ? ' is-remote' : ''}`;
+
+  const remoteBadge = p.remoteCount > 0
+    ? `<span class="sc-remote-badge" title="包含 ${p.remoteCount} 个 Remote 会话">Remote ${p.remoteCount}</span>`
+    : '';
+  const subBadge = p.subagentCount > 0
+    ? `<span class="sc-sub-badge" title="共含 ${p.subagentCount} 个 Swarm / 子代理会话">含 ${p.subagentCount} 个子代理</span>`
+    : '';
+  const archBadge = p.archivedCount > 0 && p.archivedCount === p.count
+    ? '<span class="sc-arch-badge">全部已归档</span>'
+    : '';
+
+  card.innerHTML = `
+    <div class="sc-top">
+      <span class="sc-title" title="Project / Workspace: ${escapeHtml(p.name)}"><span class="pc-folder-ico" aria-hidden="true">📁</span>${escapeHtml(p.name)}</span>
+      <span class="sc-time">${escapeHtml(formatRelativeTime(p.lastModifiedTime))}<br/>${escapeHtml(p.dateKey || '')}</span>
+    </div>
+    <div class="sc-meta-row">
+      <span class="pc-count-badge">${p.count} 个会话</span>
+      ${remoteBadge}
+      ${archBadge}
+      ${subBadge}
+    </div>
+    <div class="sc-mid">
+      <div class="sc-ring-wrap">
+        <svg viewBox="0 0 56 56" width="56" height="56">
+          <circle cx="28" cy="28" r="${r}" fill="none" stroke="var(--track)" stroke-width="5" />
+          <circle cx="28" cy="28" r="${r}" fill="none" stroke="var(--proj-accent)" stroke-width="5"
+            stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}"
+            stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 28 28)" />
+          <text x="28" y="26" text-anchor="middle" fill="var(--fg)" font-size="9.5" font-weight="700">${escapeHtml(core.formatTokens(p.totalTokens || 0))}</text>
+          <text x="28" y="37" text-anchor="middle" fill="var(--muted)" font-size="8.5">${pct > 0 ? pct.toFixed(1) + '%' : '0%'}</text>
+        </svg>
+      </div>
+      <div class="sc-stats">
+        <div class="sc-stat-row"><span class="k">会话 / 轮次</span><span class="v">${p.count} 条 · ${p.turns || 0} 轮</span></div>
+        <div class="sc-stat-row"><span class="k">Token 总用量</span><span class="v">${escapeHtml(core.formatTokens(p.totalTokens || 0))}</span></div>
+        <div class="sc-stat-row"><span class="k">总预估费用</span><span class="v">${escapeHtml(p.priced ? formatCurrency(p.costUsd, settings) : '—')}</span></div>
+      </div>
+    </div>
+    <div class="sc-last-msg pc-footer">
+      <span class="pc-footer-txt" title="${escapeHtml(p.latestTitle || '')}">最近: ${escapeHtml(p.latestTitle || '—')}</span>
+      <span class="pc-enter-hint">展开 ›</span>
+    </div>
+  `;
+  card.addEventListener('click', () => {
+    state.projectFilter = p.name;
+    renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+  });
+  return card;
+}
+
 function renderSessionsBrowser(ov, settings) {
   const allConvs = Array.isArray(ov?.conversations) ? ov.conversations : [];
-  const projects = Array.isArray(ov?.projects) ? ov.projects : [];
   const projPillsEl = el('project-pills');
+  const drillBarEl = el('project-drill-bar');
+  const drillTitleEl = el('drill-proj-title');
+  const drillStatsEl = el('drill-proj-stats');
   const gridEl = el('sessions-grid');
   const countEl = el('sessions-count');
   const remotePillEl = el('sessions-remote-pill');
@@ -449,11 +613,21 @@ function renderSessionsBrowser(ov, settings) {
     }
   }
 
+  const baseFiltered = allConvs.filter(c => {
+    if (state.sourceFilter === 'local' && c.isRemote) return false;
+    if (state.sourceFilter === 'remote' && !c.isRemote) return false;
+    if (state.archiveFilter === 'active' && c.archived) return false;
+    if (state.archiveFilter === 'archived' && !c.archived) return false;
+    return true;
+  });
+
+  const groupedBase = groupSessionsByProject(baseFiltered, { sortBy: state.sortBy });
+
   if (projPillsEl) {
-    const btns = [`<button type="button" class="proj-pill${state.projectFilter === 'all' ? ' active' : ''}" data-proj="all">全部 ${allConvs.length}</button>`];
-    for (const p of projects) {
+    const btns = [`<button type="button" class="proj-pill${state.projectFilter === 'all' ? ' active' : ''}" data-proj="all">全部 (${groupedBase.projects.length} 项目 · ${baseFiltered.length} 会话)</button>`];
+    for (const p of groupedBase.projects) {
       const active = state.projectFilter === p.name ? ' active' : '';
-      btns.push(`<button type="button" class="proj-pill${active}" data-proj="${escapeHtml(p.name)}">${escapeHtml(p.name)} ${p.count}</button>`);
+      btns.push(`<button type="button" class="proj-pill${active}" data-proj="${escapeHtml(p.name)}">📁 ${escapeHtml(p.name)} ${p.count}</button>`);
     }
     projPillsEl.innerHTML = btns.join('');
     projPillsEl.querySelectorAll('.proj-pill').forEach(btn => {
@@ -466,110 +640,97 @@ function renderSessionsBrowser(ov, settings) {
 
   const q = state.searchQuery.trim().toLowerCase();
   const terms = q ? q.split(/\s+/).filter(Boolean) : [];
-  let filtered = allConvs.filter(c => {
-    if (state.sourceFilter === 'local' && c.isRemote) return false;
-    if (state.sourceFilter === 'remote' && !c.isRemote) return false;
-    if (state.archiveFilter === 'active' && c.archived) return false;
-    if (state.archiveFilter === 'archived' && !c.archived) return false;
-    if (state.projectFilter !== 'all' && c.projectName !== state.projectFilter) return false;
-    if (terms.length) {
-      const subNames = Array.isArray(c.subagents) ? c.subagents.map(s => s.title).join(' ') : '';
-      const srcTag = c.isRemote ? `remote ssh 远端 ${c.remoteHost || ''}` : 'local 本机';
-      const hay = `${c.title || ''} ${subNames} ${c.parentTitle || ''} ${c.projectName || ''} ${srcTag} ${c.lastMessage || ''} ${c.searchText || ''} ${c.id || ''}`.toLowerCase();
-      if (!terms.every(t => hay.includes(t))) return false;
-    }
-    return true;
-  });
 
-  if (state.sortBy === 'tokens') {
-    filtered.sort((a, b) => (b.totalTokens || 0) - (a.totalTokens || 0));
-  } else if (state.sortBy === 'context') {
-    filtered.sort((a, b) => (b.latestContext?.used || 0) - (a.latestContext?.used || 0));
-  } else {
-    filtered.sort((a, b) => (Date.parse(b.lastModifiedTime || '') || 0) - (Date.parse(a.lastModifiedTime || '') || 0));
+  // Mode 1: Drilled into a specific project
+  if (state.projectFilter !== 'all') {
+    const drilledList = sortConversationsList(
+      baseFiltered.filter(c => String(c.projectName || '').trim() === state.projectFilter && matchesSessionSearch(c, terms)),
+      state.sortBy
+    );
+    if (drillBarEl) drillBarEl.hidden = false;
+    if (drillTitleEl) drillTitleEl.textContent = `📁 ${state.projectFilter}`;
+    if (drillStatsEl) {
+      let totTok = 0;
+      let totTurns = 0;
+      let totSteps = 0;
+      let totCost = 0;
+      let priced = false;
+      let remCnt = 0;
+      for (const c of drilledList) {
+        totTok += Number(c.totalTokens || 0);
+        totTurns += Number(c.turns || 0);
+        totSteps += Number(c.steps || 0);
+        if (c.isRemote) remCnt++;
+        if (c.priced && c.costUsd != null) {
+          totCost += Number(c.costUsd || 0);
+          priced = true;
+        }
+      }
+      const parts = [`${drilledList.length} 个会话`, `${totTurns} 轮 ${totSteps} 步`, `${core.formatTokens(totTok)} Token`];
+      if (priced) parts.push(formatCurrency(totCost, settings));
+      if (remCnt > 0) parts.push(`Remote ${remCnt}`);
+      drillStatsEl.textContent = parts.join(' · ');
+    }
+    if (countEl) {
+      countEl.textContent = String(drilledList.length);
+      countEl.title = `项目 ${state.projectFilter} 下共 ${drilledList.length} 个会话`;
+    }
+    if (!gridEl) return;
+    if (!drilledList.length) {
+      gridEl.innerHTML = '<div class="empty-state">该项目在当前筛选条件下暂无会话</div>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const c of drilledList) {
+      frag.appendChild(createSessionCard(c, settings, terms));
+    }
+    gridEl.replaceChildren(frag);
+    return;
   }
 
-  if (countEl) countEl.textContent = String(filtered.length);
-  if (!gridEl) return;
+  // Top-level modes: hide drill bar
+  if (drillBarEl) drillBarEl.hidden = true;
 
-  if (!filtered.length) {
+  // Mode 2: Active search query at top level -> flat matching sessions with snippets
+  if (terms.length > 0) {
+    const matched = sortConversationsList(
+      baseFiltered.filter(c => matchesSessionSearch(c, terms)),
+      state.sortBy
+    );
+    if (countEl) {
+      countEl.textContent = String(matched.length);
+      countEl.title = `搜索命中 ${matched.length} 个会话`;
+    }
+    if (!gridEl) return;
+    if (!matched.length) {
+      gridEl.innerHTML = '<div class="empty-state">暂无匹配的会话</div>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const c of matched) {
+      frag.appendChild(createSessionCard(c, settings, terms));
+    }
+    gridEl.replaceChildren(frag);
+    return;
+  }
+
+  // Mode 3: Default Project-first overview + standalone (no-project) sessions outside
+  if (countEl) {
+    countEl.textContent = String(baseFiltered.length);
+    countEl.title = `${groupedBase.projects.length} 个项目 · ${groupedBase.standalone.length} 个无项目独立会话`;
+  }
+  if (!gridEl) return;
+  if (!groupedBase.projects.length && !groupedBase.standalone.length) {
     gridEl.innerHTML = '<div class="empty-state">暂无匹配的会话</div>';
     return;
   }
 
   const frag = document.createDocumentFragment();
-  for (const c of filtered) {
-    const ctx = c.latestContext;
-    const budget = settings?.customBudget || ctx?.budget || null;
-    const used = ctx?.used ?? null;
-    const pct = (used !== null && budget > 0) ? Math.min(100, (used / budget) * 100) : (ctx?.percent ?? 0);
-    const ringColor = pct >= 85 ? 'var(--crit)' : (pct >= 65 ? 'var(--warn)' : '#10b981');
-    const r = 22;
-    const circ = 2 * Math.PI * r;
-    const dashOffset = circ * (1 - Math.max(0, Math.min(100, pct)) / 100);
-
-    const card = document.createElement('button');
-    card.type = 'button';
-    card.className = `session-card${c.isRemote ? ' is-remote' : ''}`;
-    let subBadge = '';
-    if (c.subagentCount > 0) {
-      subBadge = `<span class="sc-sub-badge" title="已合并 ${c.subagentCount} 个 Swarm / 子代理会话（合计 ${escapeHtml(core.formatTokens(c.subagentTokens || 0))}）">含 ${c.subagentCount} 个子代理</span>`;
-    } else if (c.isSubagent) {
-      subBadge = `<span class="sc-sub-badge" title="${escapeHtml(c.parentTitle ? `所属会话: ${c.parentTitle}` : '子代理会话')}">子代理</span>`;
-    }
-    const remoteBadge = c.isRemote
-      ? `<span class="sc-remote-badge" title="SSH Remote: ${escapeHtml(c.remoteHost || 'SSH Remote')}">Remote · ${escapeHtml(c.remoteHost || 'SSH')}</span>`
-      : '';
-    const ledgerBadge = c.fromLedger
-      ? `<span class="sc-ledger-badge" title="源自本机 usage-ledger.json 统一账本">账本</span>`
-      : '';
-    const archBadge = c.archived ? '<span class="sc-arch-badge">已归档</span>' : '';
-    const titleHtml = terms.length ? highlightText(c.title, terms) : escapeHtml(c.title);
-    let previewHtml = c.lastMessage ? `最后消息 ${escapeHtml(c.lastMessage)}` : '暂无消息预览';
-    if (terms.length) {
-      const lastLower = String(c.lastMessage || '').toLowerCase();
-      if (c.lastMessage && terms.some(t => lastLower.includes(t))) {
-        previewHtml = `最后消息 ${highlightText(c.lastMessage, terms)}`;
-      } else {
-        const snippet = findSearchSnippet(c.searchText, terms);
-        if (snippet) {
-          previewHtml = `匹配内容 ${highlightText(snippet, terms)}`;
-        }
-      }
-    }
-    card.innerHTML = `
-      <div class="sc-top">
-        <span class="sc-title" title="${escapeHtml(c.title)}">${titleHtml}</span>
-        <span class="sc-time">${escapeHtml(formatRelativeTime(c.lastModifiedTime))}<br/>${escapeHtml(c.dateKey || '')}</span>
-      </div>
-      <div class="sc-meta-row">
-        <span class="sc-proj">${escapeHtml(c.projectName || '默认项目')}</span>
-        ${remoteBadge}
-        ${ledgerBadge}
-        ${archBadge}
-        ${subBadge}
-      </div>
-      <div class="sc-mid">
-        <div class="sc-ring-wrap">
-          <svg viewBox="0 0 56 56" width="56" height="56">
-            <circle cx="28" cy="28" r="${r}" fill="none" stroke="var(--track)" stroke-width="5" />
-            <circle cx="28" cy="28" r="${r}" fill="none" stroke="${ringColor}" stroke-width="5"
-              stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}"
-              stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 28 28)" />
-            <text x="28" y="26" text-anchor="middle" fill="var(--fg)" font-size="9.5" font-weight="700">${escapeHtml(used != null ? core.formatTokens(used) : '—')}</text>
-            <text x="28" y="37" text-anchor="middle" fill="var(--muted)" font-size="8.5">${pct > 0 ? pct.toFixed(1) + '%' : '—'}</text>
-          </svg>
-        </div>
-        <div class="sc-stats">
-          <div class="sc-stat-row"><span class="k">轮次</span><span class="v">${c.turns || 0} 轮 ${c.steps || 0} 步</span></div>
-          <div class="sc-stat-row"><span class="k">Token 总用量</span><span class="v">${escapeHtml(core.formatTokens(c.totalTokens || 0))}</span></div>
-          <div class="sc-stat-row"><span class="k">总预估费用</span><span class="v">${escapeHtml(c.priced ? formatCurrency(c.costUsd, settings) : '—')}</span></div>
-        </div>
-      </div>
-      <div class="sc-last-msg">${previewHtml}</div>
-    `;
-    card.addEventListener('click', () => openSessionDetail(c.id, c.title, c));
-    frag.appendChild(card);
+  for (const p of groupedBase.projects) {
+    frag.appendChild(createProjectCard(p, settings));
+  }
+  for (const c of groupedBase.standalone) {
+    frag.appendChild(createSessionCard(c, settings, []));
   }
   gridEl.replaceChildren(frag);
 }
@@ -731,8 +892,9 @@ function render() {
   const k = ov?.kpis || {};
 
   // Header controls
+  const hasCustomDate = Boolean(state.dateFilter || state.customStartDate || state.customEndDate);
   document.querySelectorAll('.seg-tab[data-range]').forEach(btn => {
-    btn.classList.toggle('active', btn.getAttribute('data-range') === state.range);
+    btn.classList.toggle('active', !hasCustomDate && btn.getAttribute('data-range') === state.range);
   });
   document.querySelectorAll('.seg-tab[data-sort]').forEach(btn => {
     btn.classList.toggle('active', btn.getAttribute('data-sort') === state.sortBy);
@@ -742,11 +904,31 @@ function render() {
   });
 
   el('ver-badge').textContent = `v${p?.version || '1.0.0'}`;
-  el('date-range-pill').textContent = ov?.dateRange ? `${ov.dateRange.startDate} → ${ov.dateRange.endDate}` : '— → —';
+  const datePill = el('date-range-pill');
+  const startEl = el('date-start');
+  const endEl = el('date-end');
+  const drStart = ov?.dateRange?.startDate;
+  const drEnd = ov?.dateRange?.endDate;
+  const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+  if (startEl && document.activeElement !== startEl) {
+    startEl.value = isoRe.test(String(drStart || '')) ? drStart : '';
+  }
+  if (endEl && document.activeElement !== endEl) {
+    endEl.value = isoRe.test(String(drEnd || '')) ? drEnd : '';
+  }
+  if (datePill) {
+    datePill.classList.toggle('active', hasCustomDate);
+  }
   const clearDateBtn = el('btn-clear-date');
   if (clearDateBtn) {
-    clearDateBtn.hidden = !state.dateFilter;
-    clearDateBtn.textContent = state.dateFilter ? `日期: ${state.dateFilter} ×` : '';
+    clearDateBtn.hidden = !hasCustomDate;
+    if (state.dateFilter) {
+      clearDateBtn.textContent = `日期: ${state.dateFilter} ×`;
+    } else if (state.customStartDate || state.customEndDate) {
+      clearDateBtn.textContent = `区间: ${(drStart || state.customStartDate || '').slice(5)} ~ ${(drEnd || state.customEndDate || '').slice(5)} ×`;
+    } else {
+      clearDateBtn.textContent = '';
+    }
   }
 
   const topErr = state.clientError || (p && p.ok === false ? p.errors?.[0] : null);
@@ -828,7 +1010,7 @@ function render() {
   el('kpi-duration').textContent = formatDurationHuman(k.activeDurationSec || 0);
   el('kpi-duration-sub').textContent = `模型调用 ${core.formatTokens(k.totalModelCalls || 0)}`;
 
-  renderDailyDualChart(ov?.dailySeries, settings);
+  renderDailyDualChart(ov?.dailySeries, settings, ov?.dateRange);
   renderDonuts(ov, settings);
   renderModelUsage(ov?.modelUsage, settings);
   renderHeatmap(ov?.activityHeatmap);
@@ -850,13 +1032,19 @@ function syncRefreshButtons() {
   }
 }
 
+function localFilterOptions() {
+  return {
+    range: state.range,
+    dateFilter: state.dateFilter,
+    startDate: state.customStartDate,
+    endDate: state.customEndDate
+  };
+}
+
 function applyLocalDateView() {
   const ds = state.payload?.overviewDataset;
   if (ds) {
-    state.payload.overview = aggregateFromCompactDataset(ds, {
-      range: state.range,
-      dateFilter: state.dateFilter
-    });
+    state.payload.overview = aggregateFromCompactDataset(ds, localFilterOptions());
     render();
     return;
   }
@@ -870,18 +1058,36 @@ async function refreshSnapshot(force = false) {
   syncRefreshButtons();
   try {
     const args = { range: state.range, force: Boolean(force) };
+    if (!force && state.payload?.datasetRev && state.payload?.overviewDataset) {
+      args.knownDatasetRev = state.payload.datasetRev;
+    }
     if (state.dateFilter) args.dateFilter = state.dateFilter;
+    if (!state.dateFilter && state.customStartDate) args.startDate = state.customStartDate;
+    if (!state.dateFilter && state.customEndDate) args.endDate = state.customEndDate;
     const res = await app.callServerTool({
       name: 'get_context_snapshot',
       arguments: args
     });
     if (res?.structuredContent) {
-      state.payload = res.structuredContent;
-      if (state.payload.overviewDataset) {
-        state.payload.overview = aggregateFromCompactDataset(state.payload.overviewDataset, {
-          range: state.range,
-          dateFilter: state.dateFilter
-        });
+      if (res.structuredContent.unchanged && state.payload?.overviewDataset) {
+        state.payload = {
+          ...state.payload,
+          ok: res.structuredContent.ok,
+          lsSource: res.structuredContent.lsSource ?? state.payload.lsSource,
+          datasetRev: res.structuredContent.datasetRev || state.payload.datasetRev,
+          availableSshHosts: res.structuredContent.availableSshHosts ?? state.payload.availableSshHosts,
+          remoteSyncStatus: res.structuredContent.remoteSyncStatus ?? state.payload.remoteSyncStatus,
+          syncStatus: res.structuredContent.syncStatus ?? state.payload.syncStatus,
+          quota: res.structuredContent.quota !== undefined ? res.structuredContent.quota : state.payload.quota,
+          settings: res.structuredContent.settings ?? state.payload.settings,
+          errors: res.structuredContent.errors ?? state.payload.errors,
+          fetchedAt: res.structuredContent.fetchedAt || Date.now()
+        };
+      } else {
+        state.payload = res.structuredContent;
+        if (state.payload.overviewDataset) {
+          state.payload.overview = aggregateFromCompactDataset(state.payload.overviewDataset, localFilterOptions());
+        }
       }
       state.clientError = null;
     }
@@ -928,14 +1134,47 @@ function bindEvents() {
   el('btn-sessions-refresh')?.addEventListener('click', () => refreshSnapshot(true));
   el('btn-clear-date').addEventListener('click', () => {
     state.dateFilter = null;
+    state.customStartDate = null;
+    state.customEndDate = null;
     applyLocalDateView();
   });
+
+  const onCustomDateChange = () => {
+    const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+    let s = String(el('date-start')?.value || '').trim();
+    let e = String(el('date-end')?.value || '').trim();
+    if (!isoRe.test(s)) s = '';
+    if (!isoRe.test(e)) e = '';
+    if (s && e && s === e) {
+      state.dateFilter = s;
+      state.customStartDate = null;
+      state.customEndDate = null;
+    } else if (s || e) {
+      if (s && e && s > e) {
+        const tmp = s;
+        s = e;
+        e = tmp;
+      }
+      state.dateFilter = null;
+      state.customStartDate = s || null;
+      state.customEndDate = e || null;
+    } else {
+      state.dateFilter = null;
+      state.customStartDate = null;
+      state.customEndDate = null;
+    }
+    applyLocalDateView();
+  };
+  el('date-start')?.addEventListener('change', onCustomDateChange);
+  el('date-end')?.addEventListener('change', onCustomDateChange);
 
   el('daily-chart-wrap')?.addEventListener('click', e => {
     const grp = e.target?.closest?.('.chart-day-grp[data-date]');
     const dk = grp?.getAttribute('data-date');
     if (!dk) return;
     state.dateFilter = state.dateFilter === dk ? null : dk;
+    state.customStartDate = null;
+    state.customEndDate = null;
     applyLocalDateView();
   });
 
@@ -944,6 +1183,8 @@ function bindEvents() {
     const dk = btn?.getAttribute('data-date');
     if (!dk) return;
     state.dateFilter = state.dateFilter === dk ? null : dk;
+    state.customStartDate = null;
+    state.customEndDate = null;
     applyLocalDateView();
   });
 
@@ -951,6 +1192,8 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       state.range = btn.getAttribute('data-range') || '30d';
       state.dateFilter = null;
+      state.customStartDate = null;
+      state.customEndDate = null;
       applyLocalDateView();
     });
   });
@@ -1007,6 +1250,11 @@ function bindEvents() {
     renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
   });
 
+  el('btn-back-projects')?.addEventListener('click', () => {
+    state.projectFilter = 'all';
+    renderSessionsBrowser(state.payload?.overview, state.payload?.settings);
+  });
+
   el('btn-save-budget').addEventListener('click', () => {
     const raw = Number(el('budget-input').value);
     if (Number.isFinite(raw) && raw >= 1000) {
@@ -1057,10 +1305,7 @@ app.ontoolresult = result => {
       state.dateFilter = state.payload.overview.dateRange.dateFilter || null;
     }
     if (state.payload.overviewDataset) {
-      state.payload.overview = aggregateFromCompactDataset(state.payload.overviewDataset, {
-        range: state.range,
-        dateFilter: state.dateFilter
-      });
+      state.payload.overview = aggregateFromCompactDataset(state.payload.overviewDataset, localFilterOptions());
     }
     state.clientError = null;
   }

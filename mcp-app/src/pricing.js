@@ -18,24 +18,24 @@ const MODEL_PRICING_TIERS = [
     rates: { input: 0.8, cacheRead: 0.08, cacheWrite: 1.0, output: 4.0 }
   },
   {
-    id: 'gemini-4-neon',
-    patterns: [/gemini[-\s]*4.*neon/i, /orchestrator.*neon/i, /gemini.*neon/i, /gemini[-\s]*3.*pro/i, /gemini[-\s]*2\.5.*pro/i, /gemini.*pro/i],
-    rates: { input: 1.25, cacheRead: 0.125, cacheWrite: 1.5625, output: 10.0 }
+    id: 'gemini-4-hydrogen',
+    patterns: [/gemini[-\s]*4.*hydrogen/i, /orchestrator.*hydrogen/i, /gemini.*hydrogen/i],
+    rates: { input: 2.0, cacheRead: 0.2, cacheWrite: 2.5, output: 12.0 }
   },
   {
     id: 'gemini-4-carbon',
-    patterns: [/gemini[-\s]*4.*carbon/i, /orchestrator.*carbon/i],
+    patterns: [/gemini[-\s]*4.*carbon/i, /orchestrator.*carbon/i, /gemini.*carbon/i, /^gemini-pro-orchestrator$/i],
     rates: { input: 0.6, cacheRead: 0.06, cacheWrite: 0.75, output: 5.0 }
   },
   {
     id: 'gemini-4-argon',
-    patterns: [/gemini[-\s]*4.*argon/i, /orchestrator.*argon/i],
+    patterns: [/gemini[-\s]*4.*argon/i, /orchestrator.*argon/i, /gemini.*argon/i],
     rates: { input: 0.25, cacheRead: 0.025, cacheWrite: 0.3125, output: 2.0 }
   },
   {
-    id: 'gemini-4-hydrogen',
-    patterns: [/gemini[-\s]*4.*hydrogen/i, /gemini.*hydrogen/i],
-    rates: { input: 2.0, cacheRead: 0.2, cacheWrite: 2.5, output: 12.0 }
+    id: 'gemini-4-neon',
+    patterns: [/gemini[-\s]*4.*neon/i, /orchestrator.*neon/i, /gemini.*neon/i, /gemini[-\s]*3.*pro/i, /gemini[-\s]*2\.5.*pro/i, /gemini.*pro/i],
+    rates: { input: 1.25, cacheRead: 0.125, cacheWrite: 1.5625, output: 10.0 }
   },
   {
     id: 'gemini-flash',

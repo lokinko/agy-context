@@ -13,6 +13,10 @@ const { recordCallsToLedger, loadLedger } = require('../meter-collector');
 const { installPlugin } = require('../mcp-app/install-plugin');
 const { lookupModelPricing, estimateCallCostUsd, formatCurrency } = require('../mcp-app/src/pricing');
 const {
+  isStandaloneProject,
+  groupSessionsByProject
+} = require('../mcp-app/src/overview-client-aggregator');
+const {
   extractSkillLoadsFromSteps,
   extractToolCallsFromSteps,
   extractCommandsFromSteps,
@@ -1321,12 +1325,26 @@ describe('MCP App plugin (context-viewer)', () => {
       { range: '7d' },
       { range: '30d' },
       { range: 'all' },
-      { range: '30d', dateFilter: '2026-11-25' }
+      { range: '30d', dateFilter: '2026-11-25' },
+      { range: '30d', startDate: '2026-11-24', endDate: '2026-11-26' },
+      { range: '30d', startDate: '2026-11-26', endDate: '2026-11-10' }
     ]) {
       const a = aggregateInsightsOverview(records, { ...q, todayKey: '2026-11-30', externalCalls: ext });
       const b = aggregateFromCompactDataset(dataset, { ...q, todayKey: '2026-11-30' });
       assert.deepEqual(b, a);
     }
+
+    const singleDay = aggregateFromCompactDataset(dataset, { range: '30d', dateFilter: '2026-11-25', todayKey: '2026-11-30' });
+    assert.equal(singleDay.dailySeries.length, 1);
+    assert.equal(singleDay.dailySeries[0].date, '2026-11-25');
+    assert.equal(singleDay.kpis.totalSessions, 1);
+
+    const swappedCustom = aggregateFromCompactDataset(dataset, { range: '30d', startDate: '2026-11-26', endDate: '2026-11-10', todayKey: '2026-11-30' });
+    assert.equal(swappedCustom.dateRange.customRange, true);
+    assert.equal(swappedCustom.dateRange.startDate, '2026-11-10');
+    assert.equal(swappedCustom.dateRange.endDate, '2026-11-26');
+    assert.equal(swappedCustom.dailySeries.length, 17);
+    assert.equal(swappedCustom.kpis.totalSessions, 2);
   });
 
   it('caches unchanged RUNNING trajectories and throttles ConversationService on non-forced refreshes', async () => {
@@ -1426,5 +1444,563 @@ describe('MCP App plugin (context-viewer)', () => {
     } finally {
       await new Promise(r => srv.close(r));
     }
+  });
+
+  it('groups real projects with aggregated usage and keeps no-project sessions standalone', () => {
+    assert.equal(isStandaloneProject('默认项目'), true);
+    assert.equal(isStandaloneProject(''), true);
+    assert.equal(isStandaloneProject('未分组'), true);
+    assert.equal(isStandaloneProject('ProjectA'), false);
+
+    const sampleConvs = [
+      {
+        id: 'c1',
+        title: 'Build auth module',
+        projectName: 'ProjectA',
+        turns: 4,
+        steps: 12,
+        totalTokens: 1000,
+        costUsd: 0.12,
+        priced: true,
+        isRemote: false,
+        archived: false,
+        subagentCount: 2,
+        latestContext: { used: 30000 },
+        lastModifiedTime: '2026-11-30T10:00:00Z',
+        dateKey: '2026-11-30'
+      },
+      {
+        id: 'c2',
+        title: 'Fix auth retry',
+        projectName: 'ProjectA',
+        turns: 2,
+        steps: 6,
+        totalTokens: 2000,
+        costUsd: 0.24,
+        priced: true,
+        isRemote: true,
+        archived: false,
+        subagentCount: 1,
+        latestContext: { used: 50000 },
+        lastModifiedTime: '2026-11-30T12:00:00Z',
+        dateKey: '2026-11-30'
+      },
+      {
+        id: 'c3',
+        title: 'Tune shaders',
+        projectName: 'ProjectB',
+        turns: 5,
+        steps: 15,
+        totalTokens: 5000,
+        costUsd: 0.5,
+        priced: true,
+        isRemote: false,
+        archived: true,
+        subagentCount: 0,
+        latestContext: { used: 90000 },
+        lastModifiedTime: '2026-11-29T09:00:00Z',
+        dateKey: '2026-11-29'
+      },
+      {
+        id: 'c4',
+        title: 'Quick question',
+        projectName: '默认项目',
+        turns: 1,
+        steps: 2,
+        totalTokens: 1200,
+        costUsd: 0.05,
+        priced: true,
+        isRemote: false,
+        archived: false,
+        latestContext: { used: 10000 },
+        lastModifiedTime: '2026-11-30T11:00:00Z',
+        dateKey: '2026-11-30'
+      },
+      {
+        id: 'c5',
+        title: 'Scratchpad chat',
+        projectName: '',
+        turns: 3,
+        steps: 7,
+        totalTokens: 800,
+        costUsd: 0.03,
+        priced: true,
+        isRemote: true,
+        archived: false,
+        latestContext: { used: 25000 },
+        lastModifiedTime: '2026-11-30T13:00:00Z',
+        dateKey: '2026-11-30'
+      }
+    ];
+
+    const byRecent = groupSessionsByProject(sampleConvs, { sortBy: 'recent' });
+    assert.equal(byRecent.totalConversations, 5);
+    assert.equal(byRecent.grandTotalTokens, 10000);
+    assert.equal(byRecent.projects.length, 2);
+    assert.equal(byRecent.standalone.length, 2);
+    assert.deepEqual(byRecent.projects.map(p => p.name), ['ProjectA', 'ProjectB']);
+    assert.deepEqual(byRecent.standalone.map(c => c.id), ['c5', 'c4']);
+
+    const projA = byRecent.projects[0];
+    assert.equal(projA.count, 2);
+    assert.equal(projA.turns, 6);
+    assert.equal(projA.steps, 18);
+    assert.equal(projA.totalTokens, 3000);
+    assert.equal(projA.costUsd, 0.36);
+    assert.equal(projA.priced, true);
+    assert.equal(projA.remoteCount, 1);
+    assert.equal(projA.localCount, 1);
+    assert.equal(projA.subagentCount, 3);
+    assert.equal(projA.sharePct, 30);
+    assert.equal(projA.latestTitle, 'Fix auth retry');
+    assert.deepEqual(projA.conversations.map(c => c.id), ['c2', 'c1']);
+
+    const projB = byRecent.projects[1];
+    assert.equal(projB.count, 1);
+    assert.equal(projB.archivedCount, 1);
+    assert.equal(projB.sharePct, 50);
+
+    const byTokens = groupSessionsByProject(sampleConvs, { sortBy: 'tokens' });
+    assert.deepEqual(byTokens.projects.map(p => p.name), ['ProjectB', 'ProjectA']);
+    assert.deepEqual(byTokens.standalone.map(c => c.id), ['c4', 'c5']);
+
+    const byContext = groupSessionsByProject(sampleConvs, { sortBy: 'context' });
+    assert.deepEqual(byContext.projects.map(p => p.name), ['ProjectB', 'ProjectA']);
+    assert.deepEqual(byContext.standalone.map(c => c.id), ['c5', 'c4']);
+  });
+
+  it('orders Gemini pricing tiers accurately and avoids broad gemini.*pro hijacking', () => {
+    assert.equal(lookupModelPricing('gemini-pro-orchestrator-argon')?.id, 'gemini-4-argon');
+    assert.equal(lookupModelPricing('gemini-pro-orchestrator-carbon')?.id, 'gemini-4-carbon');
+    assert.equal(lookupModelPricing('gemini-pro-orchestrator')?.id, 'gemini-4-carbon');
+    assert.equal(lookupModelPricing('Orchestrator Gemini 4 Neon Extra High')?.id, 'gemini-4-neon');
+    assert.equal(lookupModelPricing('Orchestrator Gemini 4 Hydrogen')?.id, 'gemini-4-hydrogen');
+    assert.equal(lookupModelPricing('gemini-flash-worker')?.id, 'gemini-flash');
+  });
+
+  it('scopes KPIs, timing, turns, tools, skills, and commands strictly to the active date window and dedups external calls across roots', () => {
+    const dayOld = '2026-11-28T10:00:00Z';
+    const dayToday = '2026-11-30T10:00:00Z';
+    const dayTodayEnd = '2026-11-30T10:00:05Z';
+
+    const convMultiDay = computeConversationInsights(
+      {
+        trajectoryId: '77777777-1111-2222-3333-444444444444',
+        summary: 'Multi-day session',
+        createdTime: dayOld,
+        lastModifiedTime: dayTodayEnd
+      },
+      [
+        { userInput: { userResponse: 'day1 turn 1' }, metadata: { createdAt: dayOld } },
+        { userInput: { userResponse: 'day1 turn 2' }, metadata: { createdAt: dayOld } },
+        {
+          type: 'CORTEX_STEP_TYPE_VIEW_FILE',
+          viewFile: { absolutePathUri: 'file:///demo/skills/beluga/SKILL.md', isSkillFile: true },
+          metadata: { createdAt: dayOld, startedAt: dayOld, completedAt: '2026-11-28T10:00:04Z', toolCall: { name: 'read_file' } }
+        },
+        {
+          type: 'CORTEX_STEP_TYPE_RUN_COMMAND',
+          runCommand: { commandLine: 'python train.py' },
+          metadata: { createdAt: dayOld, startedAt: dayOld, completedAt: '2026-11-28T10:00:03Z', toolCall: { name: 'run_command' } }
+        },
+        {
+          runCommand: {
+            commandLine: 'node codex_api.mjs --prompt test',
+            combinedOutput: {
+              full: 'Done\n---\nresponse_id: resp_shared_ext\nmodel: codex/gpt-6.2-sol\neffort: high\nelapsed_s: 3.0\nusage: in=1000 out=100 reasoning=20\n'
+            }
+          },
+          metadata: { createdAt: dayOld }
+        },
+        { userInput: { userResponse: 'today turn 1' }, metadata: { createdAt: dayToday } },
+        {
+          type: 'CORTEX_STEP_TYPE_RUN_COMMAND',
+          runCommand: { commandLine: 'git status' },
+          metadata: { createdAt: dayToday, startedAt: dayToday, completedAt: '2026-11-30T10:00:02Z', toolCall: { name: 'run_command' } }
+        },
+        { plannerResponse: { response: 'today done', thinking: 'ok' }, metadata: { createdAt: dayToday, completedAt: dayTodayEnd } }
+      ],
+      [
+        {
+          invocationId: 'md-old',
+          stepIndices: [4],
+          createdAt: dayOld,
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Carbon (Medium)',
+            timeToFirstToken: '1.0s',
+            streamingDuration: '9.0s',
+            usage: { inputTokens: 1000, cacheReadTokens: 2000, outputTokens: 200 }
+          }
+        },
+        {
+          invocationId: 'md-today',
+          stepIndices: [7],
+          createdAt: dayToday,
+          chatModel: {
+            modelDisplayName: 'Orchestrator Gemini 4 Neon Extra High',
+            timeToFirstToken: '0.5s',
+            streamingDuration: '2.0s',
+            usage: { inputTokens: 500, cacheReadTokens: 1500, outputTokens: 100, thinkingOutputTokens: 40, responseOutputTokens: 60 }
+          }
+        }
+      ]
+    );
+
+    // Session updated today (metadata touched) whose calls were ONLY on 2026-11-28
+    const convTouchedTodayNoCalls = computeConversationInsights(
+      {
+        trajectoryId: '88888888-1111-2222-3333-444444444444',
+        summary: 'Old calls touched today',
+        createdTime: dayOld,
+        lastModifiedTime: dayToday
+      },
+      [
+        { userInput: { userResponse: 'old' }, metadata: { createdAt: dayOld } },
+        {
+          runCommand: {
+            commandLine: 'node codex_api.mjs --prompt dup',
+            combinedOutput: {
+              full: 'Done\n---\nresponse_id: resp_shared_ext\nmodel: codex/gpt-6.2-sol\neffort: high\nelapsed_s: 3.0\nusage: in=1000 out=100 reasoning=20\n'
+            }
+          },
+          metadata: { createdAt: dayOld }
+        }
+      ],
+      [
+        {
+          invocationId: 'old-only-call',
+          stepIndices: [1],
+          createdAt: dayOld,
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Hydrogen (High)',
+            usage: { inputTokens: 9000, cacheReadTokens: 0, outputTokens: 1000 }
+          }
+        }
+      ]
+    );
+
+    const ds = buildCompactOverviewDataset([convMultiDay, convTouchedTodayNoCalls], { todayKey: '2026-11-30' });
+    const todayOv = aggregateFromCompactDataset(ds, { range: 'today', todayKey: '2026-11-30' });
+    const directToday = aggregateInsightsOverview([convMultiDay, convTouchedTodayNoCalls], { range: 'today', todayKey: '2026-11-30' });
+    assert.deepEqual(todayOv, directToday);
+
+    // Only convMultiDay has activity today -> old-only-call session excluded completely
+    assert.equal(todayOv.kpis.totalSessions, 1);
+    assert.equal(todayOv.kpis.totalTokens, 2100);
+    assert.equal(todayOv.kpis.totalModelCalls, 1);
+    assert.equal(todayOv.kpis.totalTurns, 1);
+    assert.equal(todayOv.kpis.totalToolCalls, 1);
+    assert.equal(todayOv.skills.totalLoads, 0);
+    assert.deepEqual(todayOv.tools.items, [{ name: 'run_command', count: 1 }]);
+    assert.deepEqual(todayOv.commands.items, [{ name: 'git', count: 1 }]);
+    assert.equal(todayOv.conversations[0].turns, 1);
+    assert.equal(todayOv.dailySeries[0].totalTokens, todayOv.kpis.totalTokens);
+    assert.equal(todayOv.modelUsage.reduce((a, m) => a + m.totalTokens, 0), todayOv.kpis.totalTokens);
+
+    // Across 30d window, external call resp_shared_ext appears in BOTH sessions' steps but must be counted ONCE
+    const monthOv = aggregateFromCompactDataset(ds, { range: '30d', todayKey: '2026-11-30' });
+    const extModel = monthOv.modelUsage.find(m => m.isExternal);
+    assert.ok(extModel);
+    assert.equal(extModel.callCount, 1);
+    assert.equal(extModel.totalTokens, 1100);
+    assert.equal(monthOv.modelUsage.reduce((a, m) => a + m.totalTokens, 0), monthOv.kpis.totalTokens);
+  });
+
+  it('refreshes RUNNING entries on TTL/WAL changes, recurses depth>=2 subagents & side questions, and supports knownDatasetRev', async () => {
+    const { clearCachesForTest } = require('../mcp-app/src/ls-client');
+    clearCachesForTest();
+
+    const stateDir = fs.mkdtempSync(path.join(tmpDir, 'wal-state-'));
+    const convDir = fs.mkdtempSync(path.join(tmpDir, 'wal-conv-'));
+    const annDir = fs.mkdtempSync(path.join(tmpDir, 'wal-ann-'));
+
+    const idleId = '10101010-1111-2222-3333-444444444444';
+    const runId = '20202020-1111-2222-3333-444444444444';
+    const childId = '30303030-1111-2222-3333-444444444444';
+    const grandId = '40404040-1111-2222-3333-444444444444';
+    const sideQId = '50505050-1111-2222-3333-444444444444';
+    const nowIso = new Date().toISOString();
+
+    fs.writeFileSync(path.join(convDir, `${runId}.db`), 'db-base');
+    fs.writeFileSync(path.join(convDir, `${runId}.db-wal`), 'wal-v1');
+    fs.writeFileSync(path.join(annDir, `${runId}.pbtxt`), `title:"Running Root"\nside_question_cascade_ids:"${sideQId}"\n`);
+
+    let runOutTokens = 100;
+    let idleFetchCount = 0;
+    let runFetchCount = 0;
+
+    const srv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (parsed.parentConversationId === runId) {
+            return res.end(JSON.stringify({
+              conversations: [{
+                id: childId,
+                metadata: { createTime: nowIso, parentConversationId: runId, rootConversationId: runId },
+                annotations: { title: 'Level-1 Child' },
+                state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso }
+              }]
+            }));
+          }
+          if (parsed.parentConversationId === childId) {
+            return res.end(JSON.stringify({
+              conversations: [{
+                id: grandId,
+                metadata: { createTime: nowIso, parentConversationId: childId, rootConversationId: runId },
+                annotations: { title: 'Level-2 Grandchild' },
+                state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso }
+              }]
+            }));
+          }
+          return res.end(JSON.stringify({ conversations: [] }));
+        }
+        const method = req.url.split('/').pop();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (method === 'GetAllCascadeTrajectories') {
+          return res.end(JSON.stringify({
+            trajectorySummaries: {
+              [idleId]: { summary: 'Idle Root', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 1, lastModifiedTime: nowIso },
+              [runId]: { summary: 'Running Root', status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 2, lastModifiedTime: nowIso }
+            }
+          }));
+        }
+        if (method === 'GetCascadeTrajectory') {
+          const cid = parsed.cascadeId;
+          if (cid === idleId) idleFetchCount++;
+          if (cid === runId) runFetchCount++;
+          const baseGm = (inv, tok, model = 'Gemini 4 Carbon (Medium)') => [{
+            invocationId: inv,
+            stepIndices: [0],
+            createdAt: nowIso,
+            chatModel: { modelDisplayName: model, usage: { inputTokens: 1000, cacheReadTokens: 0, outputTokens: tok } }
+          }];
+          if (cid === idleId) {
+            return res.end(JSON.stringify({
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              numTotalSteps: 1,
+              trajectory: { steps: [{ userInput: { userResponse: 'hi' }, metadata: { createdAt: nowIso } }], generatorMetadata: baseGm('g-idle', 50) }
+            }));
+          }
+          if (cid === runId) {
+            return res.end(JSON.stringify({
+              status: 'CASCADE_RUN_STATUS_RUNNING',
+              lastModifiedTime: nowIso,
+              numTotalSteps: 2,
+              trajectory: {
+                metadata: { rootConversationId: runId },
+                steps: [
+                  { userInput: { userResponse: 'run' }, metadata: { createdAt: nowIso } },
+                  { type: 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT', metadata: { createdAt: nowIso, toolCall: { name: 'invoke_subagent', argumentsJson: '{}' } } }
+                ],
+                generatorMetadata: baseGm('g-run', runOutTokens, 'Orchestrator Gemini 4 Neon Extra High')
+              }
+            }));
+          }
+          if (cid === childId) {
+            return res.end(JSON.stringify({
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              numTotalSteps: 2,
+              trajectory: {
+                metadata: { parentConversationId: runId, rootConversationId: runId, subagentSpec: { role: 'Level-1 Child' } },
+                steps: [
+                  { systemMessage: { message: 'child' }, metadata: { createdAt: nowIso } },
+                  { type: 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT', metadata: { createdAt: nowIso, toolCall: { name: 'invoke_subagent', argumentsJson: '{}' } } }
+                ],
+                generatorMetadata: baseGm('g-ch', 100)
+              }
+            }));
+          }
+          if (cid === grandId || cid === sideQId) {
+            const pId = cid === grandId ? childId : runId;
+            return res.end(JSON.stringify({
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              numTotalSteps: 1,
+              trajectory: {
+                metadata: { parentConversationId: pId, rootConversationId: runId, subagentSpec: { role: cid === grandId ? 'Level-2 Grandchild' : 'Side Question' } },
+                steps: [{ userInput: { userResponse: cid === sideQId ? 'side q' : 'grand' }, metadata: { createdAt: nowIso } }],
+                generatorMetadata: baseGm(`g-${cid.slice(0, 4)}`, 200)
+              }
+            }));
+          }
+        }
+        return res.end('{}');
+      });
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const opts = {
+      stateDir,
+      conversationsDir: convDir,
+      annotationsDir: annDir,
+      forceConvSvc: true,
+      runningCacheTtlMs: 25,
+      syncBudgetMs: 0,
+      env: { ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok-wal' }
+    };
+
+    try {
+      const p1 = await fetchInsightsOverview({ range: '30d', force: false }, opts);
+      assert.equal(idleFetchCount, 1);
+      assert.equal(runFetchCount, 1);
+      // Root (1100) + Level-1 child (1100) + Level-2 grandchild (1200) + Side Question (1200) = 4600
+      const runConv = p1.payload.overview.conversations.find(c => c.id === runId);
+      assert.ok(runConv);
+      assert.equal(runConv.subagentCount, 3);
+      assert.equal(runConv.totalTokens, 4600);
+
+      // Unchanged knownDatasetRev returns lightweight unchanged payload
+      const fast = await fetchInsightsOverview({ range: '30d', force: false, knownDatasetRev: p1.payload.datasetRev }, { ...opts, runningCacheTtlMs: 60000 });
+      assert.equal(fast.payload.unchanged, true);
+      assert.equal(fast.payload.overviewDataset, undefined);
+
+      // Writing .db-wal immediately invalidates RUNNING entry even when stepCount/lastModifiedTime didn't change
+      runOutTokens = 300;
+      fs.writeFileSync(path.join(convDir, `${runId}.db-wal`), 'wal-v2-grown-content');
+      const p2 = await fetchInsightsOverview({ range: '30d', force: false }, { ...opts, runningCacheTtlMs: 60000 });
+      assert.equal(runFetchCount, 2);
+      assert.equal(idleFetchCount, 1);
+      assert.equal(p2.payload.overview.conversations.find(c => c.id === runId).totalTokens, 4800);
+
+      // Force refresh refetches RUNNING without refetching unchanged IDLE; hardRefresh refetches IDLE too
+      runOutTokens = 400;
+      await fetchInsightsOverview({ range: '30d', force: true }, opts);
+      assert.equal(runFetchCount, 3);
+      assert.equal(idleFetchCount, 1);
+
+      await fetchInsightsOverview({ range: '30d', force: true, hardRefresh: true }, opts);
+      assert.equal(idleFetchCount, 2);
+    } finally {
+      await new Promise(r => srv.close(r));
+    }
+  });
+
+  it('syncs across multiple remote SSH hubs (hub_*.json and ls_*.json with httpsPort fallback)', async () => {
+    const { clearCachesForTest } = require('../mcp-app/src/ls-client');
+    clearCachesForTest();
+    const stateDir = fs.mkdtempSync(path.join(tmpDir, 'ssh-multihub-'));
+    const nowIso = new Date().toISOString();
+    const cidHub = '61616161-1111-2222-3333-444444444444';
+    const cidLs = '71717171-1111-2222-3333-444444444444';
+
+    const makeHubSrv = (tok, cid, title) => http.createServer((req, res) => {
+      if (req.headers['x-codeium-csrf-token'] !== tok) {
+        res.writeHead(401);
+        return res.end('unauthorized');
+      }
+      const method = req.url.split('/').pop();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (method === 'GetAllCascadeTrajectories') {
+        return res.end(JSON.stringify({
+          trajectorySummaries: {
+            [cid]: { summary: title, status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 1, lastModifiedTime: nowIso, createdTime: nowIso }
+          }
+        }));
+      }
+      if (method === 'GetCascadeTrajectory') {
+        return res.end(JSON.stringify({
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          lastModifiedTime: nowIso,
+          numTotalSteps: 1,
+          trajectory: {
+            steps: [{ userInput: { userResponse: title }, metadata: { createdAt: nowIso } }],
+            generatorMetadata: [{
+              invocationId: `gm-${cid.slice(0, 6)}`,
+              stepIndices: [0],
+              createdAt: nowIso,
+              chatModel: { modelDisplayName: 'Gemini 4 Neon (High)', usage: { inputTokens: 400, cacheReadTokens: 600, outputTokens: 100 } }
+            }]
+          }
+        }));
+      }
+      return res.end('{}');
+    });
+
+    const srvHub = makeHubSrv('tok-h1', cidHub, 'Remote Hub Session');
+    const srvLs = makeHubSrv('tok-l2', cidLs, 'Remote LS Session');
+    await new Promise(r => srvHub.listen(0, '127.0.0.1', r));
+    await new Promise(r => srvLs.listen(0, '127.0.0.1', r));
+    const p1 = srvHub.address().port;
+    const p2 = srvLs.address().port;
+    const protocolsSeen = [];
+
+    try {
+      const { payload } = await fetchInsightsOverview(
+        { range: '30d', force: true },
+        {
+          stateDir,
+          disableDiskScan: true,
+          env: { ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${mockPort}`, ANTIGRAVITY_CSRF_TOKEN: 'mock-csrf-123' },
+          remoteSshHosts: ['multi-box'],
+          execSsh: async () => ({
+            hubs: [
+              { pid: 101, kind: 'hub', httpPort: p1, csrfToken: 'tok-h1' },
+              { pid: 202, kind: 'ls', httpsPort: p2, csrfToken: 'tok-l2' }
+            ],
+            diskConversations: []
+          }),
+          openTunnel: async (_host, port, tunnelOpts) => {
+            protocolsSeen.push({ port, protocol: tunnelOpts.protocol });
+            // Mock server listens on HTTP even when verifying httpsPort selection
+            return { localPort: port, origin: `http://127.0.0.1:${port}`, close: () => {} };
+          }
+        }
+      );
+
+      assert.deepEqual(protocolsSeen, [
+        { port: p1, protocol: 'http' },
+        { port: p2, protocol: 'https' }
+      ]);
+      assert.ok(payload.overview.conversations.some(c => c.id === cidHub && c.remoteHost === 'multi-box'));
+      assert.ok(payload.overview.conversations.some(c => c.id === cidLs && c.remoteHost === 'multi-box'));
+    } finally {
+      await new Promise(r => srvHub.close(r));
+      await new Promise(r => srvLs.close(r));
+    }
+  });
+
+  it('merges calls sharing responseModel across different display names into one priced model bucket', () => {
+    const iso = '2026-12-08T10:00:00Z';
+    const conv = computeConversationInsights(
+      { trajectoryId: '91919191-1111-2222-3333-444444444444', createdTime: iso, lastModifiedTime: iso },
+      [
+        { userInput: { userResponse: 'step 1' }, metadata: { createdAt: iso } },
+        { plannerResponse: { response: 'done' }, metadata: { createdAt: iso } }
+      ],
+      [
+        {
+          invocationId: 'inv-hi',
+          stepIndices: [1],
+          createdAt: iso,
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            responseModel: 'gemini-4-neon',
+            usage: { inputTokens: 1000, cacheReadTokens: 2000, outputTokens: 100 }
+          }
+        },
+        {
+          invocationId: 'inv-xhi',
+          stepIndices: [1],
+          createdAt: iso,
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (XHigh)',
+            responseModel: 'gemini-4-neon',
+            usage: { inputTokens: 2000, cacheReadTokens: 4000, outputTokens: 200 }
+          }
+        }
+      ]
+    );
+    const ov = aggregateInsightsOverview([conv], { range: '30d', todayKey: '2026-12-08' });
+    assert.equal(ov.modelUsage.length, 1);
+    assert.equal(ov.modelUsage[0].model, 'gemini-4-neon');
+    assert.equal(ov.modelUsage[0].callCount, 2);
+    assert.equal(ov.modelUsage[0].totalTokens, 9300);
+    assert.equal(ov.modelUsage[0].priced, true);
   });
 });

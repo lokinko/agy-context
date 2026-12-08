@@ -359,4 +359,71 @@ describe('meter-core', () => {
     assert.equal(canceled.model, 'Gemini 4 Hydrogen (High)');
     assert.equal(canceled.speed.displayTps, recovered.speed.displayTps);
   });
+
+  it('extracts model from modelOrAlias and avoids callId collisions via responseId/request_id', () => {
+    const c1 = core.parseGeneratorCall({
+      stepIndices: [5],
+      chatModel: {
+        modelOrAlias: { model: 'MODEL_PLACEHOLDER_M26' },
+        usage: {
+          responseId: 'resp_001',
+          inputTokens: 100,
+          cacheReadTokens: 400,
+          outputTokens: 50
+        }
+      }
+    }, '11111111-2222-3333-4444-555555555555', 0);
+    assert.equal(c1.model, 'MODEL_PLACEHOLDER_M26');
+    assert.equal(c1.callId, '11111111-2222-3333-4444-555555555555#resp_001');
+
+    const c2 = core.parseGeneratorCall({
+      stepIndices: [5],
+      chatModel: {
+        modelOrAlias: { alias: 'Orchestrator Gemini 4 Neon Extra High' },
+        customMetadata: { request_id: 'req_002' },
+        usage: {
+          inputTokens: 200,
+          cacheReadTokens: 800,
+          outputTokens: 80
+        }
+      }
+    }, '11111111-2222-3333-4444-555555555555', 1);
+    assert.equal(c2.model, 'Orchestrator Gemini 4 Neon Extra High');
+    assert.equal(c2.callId, '11111111-2222-3333-4444-555555555555#req_002');
+    assert.notEqual(c1.callId, c2.callId);
+
+    // responseModel takes precedence over modelDisplayName; empty responseModel falls back to modelDisplayName
+    const withResp = core.parseGeneratorCall({
+      stepIndices: [6],
+      chatModel: {
+        modelDisplayName: 'Gemini 4 Neon (XHigh)',
+        responseModel: 'gemini-4-neon',
+        model: 'MODEL_PLACEHOLDER_M535',
+        usage: { responseId: 'resp_003', inputTokens: 100, outputTokens: 20 }
+      }
+    }, '11111111-2222-3333-4444-555555555555', 2);
+    assert.equal(withResp.model, 'gemini-4-neon');
+
+    const sumWithResp = core.summarize({
+      chatModel: {
+        modelDisplayName: 'Gemini 4 Neon (XHigh)',
+        responseModel: 'gemini-4-neon',
+        model: 'MODEL_PLACEHOLDER_M535',
+        usage: { inputTokens: 100, outputTokens: 20 },
+        chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 100000 } }
+      }
+    });
+    assert.equal(sumWithResp.model, 'gemini-4-neon');
+
+    const fallbackDisplay = core.parseGeneratorCall({
+      stepIndices: [7],
+      chatModel: {
+        modelDisplayName: 'Orchestrator (Neon)',
+        responseModel: '',
+        model: 'MODEL_PLACEHOLDER_M537',
+        usage: { inputTokens: 50, outputTokens: 10 }
+      }
+    }, '11111111-2222-3333-4444-555555555555', 3);
+    assert.equal(fallbackDisplay.model, 'Orchestrator (Neon)');
+  });
 });

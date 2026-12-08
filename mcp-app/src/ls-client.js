@@ -23,6 +23,7 @@ const {
   resolveConversationTitle,
   computeConversationInsights,
   buildOverviewAndDataset,
+  aggregateFromCompactDataset,
   aggregateInsightsOverview
 } = require('./insights-aggregator');
 const { formatCurrency, estimateCallCostUsd } = require('./pricing');
@@ -35,22 +36,37 @@ const {
 } = require('./remote-ssh');
 
 const UUID_RE = /^[a-f\d-]{36}$/i;
-const INSIGHTS_CACHE_VERSION = 5;
+const INSIGHTS_CACHE_VERSION = 7;
 const DEFAULT_SYNC_BUDGET_MS = 12000;
 const REMOTE_SYNC_TTL_MS = 60 * 1000;
 const CONV_SVC_TTL_MS = 5 * 60 * 1000;
+const RUNNING_CACHE_TTL_MS = 4000;
+const LS_TRAJ_TTL_MS = 20000;
+const DISK_SCAN_TTL_MS = 5000;
+const DEFAULT_MAX_CONVERSATIONS = 2000;
+const CACHE_FLUSH_DEBOUNCE_MS = 1200;
 const _lastRemoteSyncAt = new Map();
 const _insightsCacheMem = new Map();
 const _convSvcCache = new Map();
 const _ledgerSyncedOnce = new Set();
+const _pbtxtCache = new Map();
+const _sqliteSummariesCache = new Map();
+const _diskScanMemo = new Map();
+const _lsTrajectoriesCache = new Map();
+const _rawTrajectoryMemo = new Map();
+const _ledgerIndexMemo = new Map();
+const _datasetMemo = new Map();
+const _cacheRevByStateDir = new Map();
+const _pendingCacheWrites = new Map();
+let _beforeExitRegistered = false;
 const DEFAULT_INSIGHTS_UI_SETTINGS = {
   currency: 'CNY',
   usdToCny: 7.25,
   autoRefresh: true,
   remoteSshHosts: []
 };
-const _httpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
-const _httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 8, rejectUnauthorized: false });
+const _httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+const _httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, rejectUnauthorized: false });
 
 function normalizeLsAddress(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -178,17 +194,132 @@ function writeJsonAtomicSync(filePath, data) {
   fs.renameSync(tmp, filePath);
 }
 
+function dehydrateCallForDisk(c) {
+  if (!c || typeof c !== 'object') return c;
+  if (Array.isArray(c)) return c;
+  return [
+    c.callId || '',
+    c.model || '',
+    Math.max(0, Number(c.inputTokens || 0) || 0),
+    Math.max(0, Number(c.cacheWriteTokens || 0) || 0),
+    Math.max(0, Number(c.cacheReadTokens || 0) || 0),
+    Math.max(0, Number(c.outputTokens || 0) || 0),
+    Math.max(0, Number(c.thinkingTokens || 0) || 0),
+    c.priced && c.costUsd !== null && c.costUsd !== undefined ? Number(c.costUsd) : null,
+    c.isExternal ? 1 : 0,
+    c.source || null
+  ];
+}
+
+function hydrateCallFromDisk(raw, dk) {
+  if (!raw) return null;
+  if (!Array.isArray(raw)) return raw;
+  const inputTokens = Number(raw[2] || 0);
+  const cacheWriteTokens = Number(raw[3] || 0);
+  const cacheReadTokens = Number(raw[4] || 0);
+  const outputTokens = Number(raw[5] || 0);
+  const thinkingTokens = Number(raw[6] || 0);
+  const totalInput = inputTokens + cacheWriteTokens + cacheReadTokens;
+  const uncachedInput = inputTokens + cacheWriteTokens;
+  const totalTokens = totalInput + outputTokens;
+  const costUsd = raw[7] !== null && raw[7] !== undefined ? Number(raw[7]) : null;
+  return {
+    callId: String(raw[0] || ''),
+    model: String(raw[1] || ''),
+    isExternal: Boolean(raw[8]),
+    source: raw[9] || null,
+    inputTokens,
+    cacheWriteTokens,
+    cacheReadTokens,
+    totalInput,
+    uncachedInput,
+    outputTokens,
+    thinkingTokens,
+    responseTokens: Math.max(0, outputTokens - thinkingTokens),
+    totalTokens,
+    hasInputCacheFields: totalInput > 0,
+    dateKey: dk,
+    costUsd,
+    priced: costUsd !== null
+  };
+}
+
+function dehydrateRecordForDisk(rec) {
+  if (!rec || typeof rec !== 'object' || !rec.byDay) return rec;
+  const compactByDay = {};
+  for (const [dk, b] of Object.entries(rec.byDay)) {
+    if (!b || typeof b !== 'object') continue;
+    compactByDay[dk] = {
+      ...b,
+      calls: Array.isArray(b.calls) ? b.calls.map(dehydrateCallForDisk) : []
+    };
+  }
+  return { ...rec, byDay: compactByDay };
+}
+
+function hydrateCacheDataInPlace(data) {
+  if (!data || typeof data !== 'object' || !data.entries || typeof data.entries !== 'object') return data;
+  for (const entry of Object.values(data.entries)) {
+    const rec = entry?.record;
+    if (!rec?.byDay || typeof rec.byDay !== 'object') continue;
+    for (const [dk, b] of Object.entries(rec.byDay)) {
+      if (Array.isArray(b?.calls) && b.calls.length && Array.isArray(b.calls[0])) {
+        b.calls = b.calls.map(c => hydrateCallFromDisk(c, dk)).filter(Boolean);
+      }
+    }
+  }
+  return data;
+}
+
+function dehydrateCacheDataForDisk(data) {
+  const entriesOut = {};
+  for (const [k, entry] of Object.entries(data?.entries || {})) {
+    if (!entry || typeof entry !== 'object') continue;
+    entriesOut[k] = entry.record
+      ? { ...entry, record: dehydrateRecordForDisk(entry.record) }
+      : entry;
+  }
+  return {
+    version: data?.version ?? INSIGHTS_CACHE_VERSION,
+    entries: entriesOut,
+    childrenByRoot: data?.childrenByRoot || {}
+  };
+}
+
 function readInsightsCacheSync(cachePath) {
   const fallback = { version: INSIGHTS_CACHE_VERSION, entries: {}, childrenByRoot: {} };
   try {
+    const mem = _insightsCacheMem.get(cachePath);
+    if (mem?.dirty && mem.data) {
+      return mem.data;
+    }
     if (!fs.existsSync(cachePath)) return fallback;
     const st = fs.statSync(cachePath);
-    const cached = _insightsCacheMem.get(cachePath);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.data) {
-      return cached.data;
+    if (mem && mem.mtimeMs === st.mtimeMs && mem.size === st.size && mem.data) {
+      return mem.data;
     }
     const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    _insightsCacheMem.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data: parsed });
+    _insightsCacheMem.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data: parsed, dirty: false });
+    return parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+async function readInsightsCacheAsync(cachePath) {
+  const fallback = { version: INSIGHTS_CACHE_VERSION, entries: {}, childrenByRoot: {} };
+  try {
+    const mem = _insightsCacheMem.get(cachePath);
+    if (mem?.dirty && mem.data) {
+      return mem.data;
+    }
+    const st = await fs.promises.stat(cachePath);
+    if (mem && mem.mtimeMs === st.mtimeMs && mem.size === st.size && mem.data) {
+      return mem.data;
+    }
+    const raw = await fs.promises.readFile(cachePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    _insightsCacheMem.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data: parsed, dirty: false });
     return parsed;
   } catch {
     return fallback;
@@ -196,11 +327,73 @@ function readInsightsCacheSync(cachePath) {
 }
 
 function writeInsightsCacheSync(cachePath, data) {
-  writeJsonAtomicSync(cachePath, data);
+  const pending = _pendingCacheWrites.get(cachePath);
+  if (pending?.timer) {
+    clearTimeout(pending.timer);
+    _pendingCacheWrites.delete(cachePath);
+  }
+  const diskData = dehydrateCacheDataForDisk(data);
+  writeJsonAtomicSync(cachePath, diskData);
   try {
     const st = fs.statSync(cachePath);
-    _insightsCacheMem.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data });
+    _insightsCacheMem.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data, dirty: false });
   } catch {}
+}
+
+function flushAllPendingCacheWritesSync() {
+  for (const [cachePath, pending] of _pendingCacheWrites.entries()) {
+    if (pending?.timer) clearTimeout(pending.timer);
+    _pendingCacheWrites.delete(cachePath);
+    if (pending?.data) {
+      try {
+        writeInsightsCacheSync(cachePath, pending.data);
+      } catch {}
+    }
+  }
+}
+
+function scheduleInsightsCacheWrite(cachePath, data, options = {}) {
+  _insightsCacheMem.set(cachePath, { mtimeMs: -1, size: -1, data, dirty: true });
+  const forceSync = Boolean(process.env.NODE_TEST_CONTEXT) || options?.syncCacheWrite === true;
+  if (forceSync) {
+    try {
+      writeInsightsCacheSync(cachePath, data);
+    } catch {}
+    return;
+  }
+  if (!_beforeExitRegistered) {
+    _beforeExitRegistered = true;
+    process.once('beforeExit', flushAllPendingCacheWritesSync);
+  }
+  const prev = _pendingCacheWrites.get(cachePath);
+  if (prev?.timer) clearTimeout(prev.timer);
+  const timer = setTimeout(async () => {
+    const entry = _pendingCacheWrites.get(cachePath);
+    _pendingCacheWrites.delete(cachePath);
+    const snapshot = entry?.data || data;
+    try {
+      const jsonStr = JSON.stringify(dehydrateCacheDataForDisk(snapshot));
+      const dir = path.dirname(cachePath);
+      await fs.promises.mkdir(dir, { recursive: true });
+      const tmp = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        await fs.promises.writeFile(tmp, jsonStr, 'utf8');
+        await fs.promises.rename(tmp, cachePath);
+        try {
+          const st = await fs.promises.stat(cachePath);
+          const curMem = _insightsCacheMem.get(cachePath);
+          if (curMem?.data === snapshot) {
+            _insightsCacheMem.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data: snapshot, dirty: false });
+          }
+        } catch {}
+      } catch (err) {
+        try { await fs.promises.unlink(tmp); } catch {}
+        throw err;
+      }
+    } catch {}
+  }, CACHE_FLUSH_DEBOUNCE_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  _pendingCacheWrites.set(cachePath, { timer, data });
 }
 
 function getInsightsUiSettings(options = {}) {
@@ -253,20 +446,66 @@ function readAnnotationPbtxt(annotationsDir, id) {
   if (!annotationsDir || !id) return null;
   try {
     const filePath = path.join(annotationsDir, `${id}.pbtxt`);
-    if (!fs.existsSync(filePath)) return null;
+    const st = fs.statSync(filePath);
+    const cached = _pbtxtCache.get(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.data;
+    }
     const raw = fs.readFileSync(filePath, 'utf8');
     const titleMatch = raw.match(/\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/);
     const title = titleMatch ? parseProtoJsonString(titleMatch[1]).trim() : '';
     const archived = /\barchived\s*:\s*true\b/.test(raw);
-    return { title, archived };
+    const planExecute = /\bplan_execute\s*:\s*true\b/.test(raw);
+    const sideQuestionCascadeIds = [];
+    const seenSq = new Set();
+    const sqRe = /(?:^|\s)side_question_cascade_ids\s*:\s*"([a-f\d-]{36})"/gi;
+    let sqMatch;
+    while ((sqMatch = sqRe.exec(raw)) !== null) {
+      const sqId = sqMatch[1].trim();
+      if (sqId && !seenSq.has(sqId)) {
+        seenSq.add(sqId);
+        sideQuestionCascadeIds.push(sqId);
+      }
+    }
+    const parsed = {
+      title,
+      archived,
+      ...(planExecute ? { planExecute: true } : {}),
+      ...(sideQuestionCascadeIds.length ? { sideQuestionCascadeIds } : {})
+    };
+    _pbtxtCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, data: parsed });
+    return parsed;
   } catch {
     return null;
+  }
+}
+
+function getFileSig(p) {
+  try {
+    const st = fs.statSync(p);
+    return `${Math.round(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return '0:0';
+  }
+}
+
+function getFileSizeSig(p) {
+  try {
+    const st = fs.statSync(p);
+    return String(st.size);
+  } catch {
+    return '0';
   }
 }
 
 function readSqliteConversationSummaries(summariesDbPath) {
   const result = new Map();
   if (!summariesDbPath || !fs.existsSync(summariesDbPath)) return result;
+  const sig = `${getFileSig(summariesDbPath)}|${getFileSizeSig(`${summariesDbPath}-wal`)}`;
+  const cached = _sqliteSummariesCache.get(summariesDbPath);
+  if (cached && cached.sig === sig) {
+    return cached.map;
+  }
   let db = null;
   try {
     const { DatabaseSync } = require('node:' + 'sqlite');
@@ -303,6 +542,7 @@ function readSqliteConversationSummaries(summariesDbPath) {
         }
       }
     } catch {}
+    _sqliteSummariesCache.set(summariesDbPath, { sig, map: result });
   } catch {
     return result;
   } finally {
@@ -324,6 +564,15 @@ function parseWorkspaceUrisList(raw) {
     uris = raw.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean);
   }
   return uris.map(uri => ({ workspaceFolderAbsoluteUri: uri }));
+}
+
+function computeWalPathsSig(walPaths) {
+  if (!walPaths || !walPaths.length) return '';
+  const parts = [];
+  for (const wp of walPaths) {
+    parts.push(`${wp}=${getFileSizeSig(wp)}`);
+  }
+  return parts.join('|');
 }
 
 function discoverDiskConversations(options = {}) {
@@ -348,6 +597,27 @@ function discoverDiskConversations(options = {}) {
     ? path.resolve(String(options.summariesDbPath))
     : path.join(agDir, 'conversation_summaries.db');
 
+  const scanKey = `${conversationsDir}|${annotationsDir}|${summariesDbPath}`;
+  const nowMs = Date.now();
+  const dirSig = getFileSig(conversationsDir);
+  const annDirSig = getFileSig(annotationsDir);
+  const dbSig = `${getFileSig(summariesDbPath)}|${getFileSizeSig(`${summariesDbPath}-wal`)}`;
+
+  if (!options.force) {
+    const memo = _diskScanMemo.get(scanKey);
+    if (
+      memo &&
+      memo.map.size > 30 &&
+      (nowMs - memo.at) < DISK_SCAN_TTL_MS &&
+      memo.dirSig === dirSig &&
+      memo.annDirSig === annDirSig &&
+      memo.dbSig === dbSig &&
+      computeWalPathsSig(memo.walPaths) === memo.walSig
+    ) {
+      return memo.map;
+    }
+  }
+
   let files = [];
   try {
     if (!fs.existsSync(conversationsDir)) return out;
@@ -356,34 +626,76 @@ function discoverDiskConversations(options = {}) {
     return out;
   }
 
-  // Prefer .db over .pb per conversation UUID
+  // Prefer .db over .pb per conversation UUID, and map companion .db-wal files
   const fileMap = new Map();
+  const walNameMap = new Map();
   for (const fname of files) {
-    const m = String(fname || '').match(/^([a-f\d-]{36})\.(db|pb)$/i);
-    if (!m) continue;
-    const id = m[1];
-    const ext = m[2].toLowerCase();
-    const prev = fileMap.get(id);
-    if (!prev || (prev.ext !== 'db' && ext === 'db')) {
-      fileMap.set(id, { ext, fullPath: path.join(conversationsDir, fname) });
+    const str = String(fname || '');
+    const m = str.match(/^([a-f\d-]{36})\.(db|pb)$/i);
+    if (m) {
+      const id = m[1];
+      const ext = m[2].toLowerCase();
+      const prev = fileMap.get(id);
+      if (!prev || (prev.ext !== 'db' && ext === 'db')) {
+        fileMap.set(id, { ext, fullPath: path.join(conversationsDir, fname) });
+      }
+      continue;
+    }
+    const wm = str.match(/^([a-f\d-]{36})\.db-wal$/i);
+    if (wm) {
+      walNameMap.set(wm[1], path.join(conversationsDir, fname));
     }
   }
 
+  let annFiles = null;
+  try {
+    if (fs.existsSync(annotationsDir)) {
+      annFiles = new Set(fs.readdirSync(annotationsDir));
+    }
+  } catch {}
+
   const sqliteMap = fileMap.size > 0 ? readSqliteConversationSummaries(summariesDbPath) : new Map();
+  const walPaths = [];
 
   for (const [id, info] of fileMap.entries()) {
     try {
       const st = fs.statSync(info.fullPath);
       if (!st.isFile() || st.size <= 0) continue;
+      let diskMtimeMs = Math.round(st.mtimeMs);
+      let diskSize = st.size;
+      if (info.ext === 'db' && walNameMap.has(id)) {
+        const walPath = walNameMap.get(id);
+        try {
+          const walSt = fs.statSync(walPath);
+          if (walSt.isFile() && walSt.size > 0) {
+            diskMtimeMs = Math.max(diskMtimeMs, Math.round(walSt.mtimeMs));
+            diskSize += walSt.size;
+            walPaths.push(walPath);
+          }
+        } catch {}
+      }
+      const annotation = (!annFiles || annFiles.has(`${id}.pbtxt`))
+        ? readAnnotationPbtxt(annotationsDir, id)
+        : null;
       out.set(id, {
         id,
-        diskMtimeMs: Math.round(st.mtimeMs),
-        diskSize: st.size,
+        diskMtimeMs,
+        diskSize,
         sqliteMeta: sqliteMap.get(id) || null,
-        annotation: readAnnotationPbtxt(annotationsDir, id)
+        annotation
       });
     } catch {}
   }
+
+  _diskScanMemo.set(scanKey, {
+    at: nowMs,
+    dirSig,
+    annDirSig,
+    dbSig,
+    walPaths,
+    walSig: computeWalPathsSig(walPaths),
+    map: out
+  });
   return out;
 }
 
@@ -397,7 +709,7 @@ function mapConversationRunStateToStatus(runState) {
 async function listAllConversationsViaService(conn, options = {}) {
   const conversations = [];
   let pageToken = '';
-  const maxPages = 10;
+  const maxPages = 25;
   for (let page = 0; page < maxPages; page++) {
     try {
       const body = {
@@ -459,52 +771,142 @@ function buildSummaryFromConversationItem(c, existing = null) {
   };
 }
 
+function stripConvItemForCache(c) {
+  if (!c || typeof c !== 'object') return c;
+  return {
+    id: c.id,
+    metadata: c.metadata ? {
+      createTime: c.metadata.createTime,
+      projectId: c.metadata.projectId,
+      parentConversationId: c.metadata.parentConversationId,
+      rootConversationId: c.metadata.rootConversationId
+    } : undefined,
+    annotations: c.annotations ? {
+      archived: c.annotations.archived,
+      title: c.annotations.title,
+      sideQuestionCascadeIds: c.annotations.sideQuestionCascadeIds,
+      planExecute: c.annotations.planExecute
+    } : undefined,
+    state: c.state ? {
+      runState: c.state.runState,
+      updateTime: c.state.updateTime,
+      summary: c.state.summary
+    } : undefined
+  };
+}
+
+function getDiskWatchSignature(options = {}, diskMap = null) {
+  if (!diskMap || diskMap.size === 0) return '';
+  const agDir = options.antigravityDir
+    ? path.resolve(String(options.antigravityDir))
+    : path.join(os.homedir(), '.gemini', 'antigravity');
+  const conversationsDir = options.conversationsDir
+    ? path.resolve(String(options.conversationsDir))
+    : path.join(agDir, 'conversations');
+  const summariesDbPath = options.summariesDbPath
+    ? path.resolve(String(options.summariesDbPath))
+    : path.join(agDir, 'conversation_summaries.db');
+  const scanKey = `${conversationsDir}|${options.annotationsDir ? path.resolve(String(options.annotationsDir)) : path.join(agDir, 'annotations')}|${summariesDbPath}`;
+  const memo = _diskScanMemo.get(scanKey);
+  const walSig = memo ? computeWalPathsSig(memo.walPaths) : '';
+  return `${getFileSig(conversationsDir)}|${getFileSig(summariesDbPath)}|${getFileSizeSig(`${summariesDbPath}-wal`)}|${walSig}`;
+}
+
 async function listConversationSummaries(conn, options = {}) {
+  const diskMap = options.preloadedDiskMap instanceof Map
+    ? options.preloadedDiskMap
+    : discoverDiskConversations(options);
+  const diskHasRichMetadata = diskMap.size > 0 && Array.from(diskMap.values()).some(d => d.sqliteMeta || d.annotation);
+  const skipTopConvSvc = diskHasRichMetadata && !options.forceConvSvc && !options.parentConversationId;
+
   const svcCacheKey = `${conn.origin}|${options.includeArchived ? '1' : '0'}`;
   const cachedSvc = !options.force && !options.disableConvSvcCache && !options.parentConversationId
     ? _convSvcCache.get(svcCacheKey)
     : null;
   const svcFresh = Boolean(cachedSvc && (Date.now() - cachedSvc.at) < CONV_SVC_TTL_MS);
 
+  const lsTrajCacheKey = `${conn.origin}|${options.conversationsDir || options.antigravityDir || 'default'}`;
+  const lsTrajTtlMs = Number.isFinite(Number(options.lsTrajTtlMs)) ? Number(options.lsTrajTtlMs) : LS_TRAJ_TTL_MS;
+  const diskWatchSig = diskHasRichMetadata ? getDiskWatchSignature(options, diskMap) : '';
+  const cachedLsTraj = (!options.force && !options.disableLsTrajCache && diskHasRichMetadata && diskMap.size > 30)
+    ? _lsTrajectoriesCache.get(lsTrajCacheKey)
+    : null;
+  const lsTrajFresh = Boolean(
+    cachedLsTraj &&
+    (Date.now() - cachedLsTraj.at) < lsTrajTtlMs &&
+    cachedLsTraj.diskWatchSig === diskWatchSig
+  );
+
+  const trajRpcPromise = lsTrajFresh
+    ? Promise.resolve(cachedLsTraj.raw)
+    : (options.prefetchedTrajPromise || callLsMethod(conn, 'GetAllCascadeTrajectories', {}, options)).then(res => {
+        if (diskHasRichMetadata && diskMap.size > 30 && !options.disableLsTrajCache && res) {
+          _lsTrajectoriesCache.set(lsTrajCacheKey, { at: Date.now(), diskWatchSig, raw: res });
+        }
+        return res;
+      });
+
   const [raw, convSvcList] = await Promise.all([
-    callLsMethod(conn, 'GetAllCascadeTrajectories', {}, options),
-    svcFresh
-      ? Promise.resolve(cachedSvc.list)
-      : listAllConversationsViaService(conn, options).then(list => {
-          if (!options.parentConversationId && !options.disableConvSvcCache && list !== undefined) {
-            _convSvcCache.set(svcCacheKey, { at: Date.now(), list });
-          }
-          return list;
-        })
+    trajRpcPromise,
+    skipTopConvSvc
+      ? Promise.resolve(null)
+      : (svcFresh
+          ? Promise.resolve(cachedSvc.list)
+          : listAllConversationsViaService(conn, options).then(list => {
+              if (!options.parentConversationId && !options.disableConvSvcCache && list !== undefined) {
+                _convSvcCache.set(svcCacheKey, { at: Date.now(), list });
+              }
+              return list;
+            }))
   ]);
   const summaries = raw?.trajectorySummaries && typeof raw.trajectorySummaries === 'object'
     ? raw.trajectorySummaries
     : {};
-  const diskMap = options.preloadedDiskMap instanceof Map
-    ? options.preloadedDiskMap
-    : discoverDiskConversations(options);
   const byId = new Map();
 
   for (const [id, s] of Object.entries(summaries)) {
     if (!UUID_RE.test(id) || !s || typeof s !== 'object') continue;
     const disk = diskMap.get(id) || null;
-    const mergedAnn = (disk?.annotation && (disk.annotation.title || disk.annotation.archived))
+    const diskAnn = disk?.annotation || null;
+    const hasDiskAnnFields = Boolean(
+      diskAnn && (
+        diskAnn.title ||
+        diskAnn.archived ||
+        diskAnn.planExecute ||
+        diskAnn.sideQuestionCascadeIds?.length
+      )
+    );
+    const mergedAnn = hasDiskAnnFields
       ? {
           ...(s.annotations || {}),
-          ...(s.annotations?.title ? {} : (disk.annotation.title ? { title: disk.annotation.title } : {})),
-          ...(s.annotations?.archived !== undefined ? {} : (disk.annotation.archived ? { archived: true } : {}))
+          ...(s.annotations?.title ? {} : (diskAnn.title ? { title: diskAnn.title } : {})),
+          ...(s.annotations?.archived !== undefined ? {} : (diskAnn.archived ? { archived: true } : {})),
+          ...(diskAnn.planExecute ? { planExecute: true } : {}),
+          ...(diskAnn.sideQuestionCascadeIds?.length ? { sideQuestionCascadeIds: diskAnn.sideQuestionCascadeIds } : {})
         }
       : s.annotations;
-    const lastModifiedTime = String(s.lastModifiedTime || s.createdTime || '');
+    const sq = lsTrajFresh ? disk?.sqliteMeta : null;
+    const effectiveStepCount = sq && Number(sq.stepCount) > Number(s.stepCount ?? 0)
+      ? Number(sq.stepCount)
+      : s.stepCount;
+    const effectiveStatus = sq?.status || s.status;
+    const lastModifiedTime = String(
+      (sq?.lastModifiedTime && (Date.parse(sq.lastModifiedTime) || 0) > (Date.parse(s.lastModifiedTime || '') || 0))
+        ? sq.lastModifiedTime
+        : (s.lastModifiedTime || s.createdTime || '')
+    );
     const mtimeMs = Date.parse(lastModifiedTime) || disk?.diskMtimeMs || 0;
     byId.set(id, {
       id,
       fromLs: true,
-      hasKnownStepCount: s.stepCount !== undefined && s.stepCount !== null,
+      hasKnownStepCount: effectiveStepCount !== undefined && effectiveStepCount !== null,
       diskMtimeMs: disk?.diskMtimeMs || null,
       diskSize: disk?.diskSize || null,
       summary: {
         ...s,
+        ...(effectiveStepCount !== undefined ? { stepCount: effectiveStepCount } : {}),
+        ...(effectiveStatus ? { status: effectiveStatus } : {}),
+        lastModifiedTime,
         ...(mergedAnn ? { annotations: mergedAnn } : {}),
         trajectoryId: id
       },
@@ -512,8 +914,8 @@ async function listConversationSummaries(conn, options = {}) {
     });
   }
 
-  const convSvcSupported = Array.isArray(convSvcList);
-  if (convSvcSupported) {
+  const convSvcSupported = skipTopConvSvc ? false : Array.isArray(convSvcList);
+  if (Array.isArray(convSvcList)) {
     for (const c of convSvcList) {
       if (!c?.id || !UUID_RE.test(c.id)) continue;
       const prev = byId.get(c.id);
@@ -555,10 +957,12 @@ async function listConversationSummaries(conn, options = {}) {
         status: sq.status || 'CASCADE_RUN_STATUS_IDLE',
         lastModifiedTime,
         ...(workspaces.length ? { workspaces } : {}),
-        ...((ann.title || ann.archived) ? {
+        ...((ann.title || ann.archived || ann.planExecute || ann.sideQuestionCascadeIds?.length) ? {
           annotations: {
             ...(ann.title ? { title: ann.title } : {}),
-            ...(ann.archived ? { archived: true } : {})
+            ...(ann.archived ? { archived: true } : {}),
+            ...(ann.planExecute ? { planExecute: true } : {}),
+            ...(ann.sideQuestionCascadeIds?.length ? { sideQuestionCascadeIds: ann.sideQuestionCascadeIds } : {})
           }
         } : {}),
         ...((parentId || sq.projectId) ? {
@@ -572,9 +976,12 @@ async function listConversationSummaries(conn, options = {}) {
     });
   }
 
+  const maxConvs = Number.isFinite(Number(options.maxConversations)) && Number(options.maxConversations) > 0
+    ? Number(options.maxConversations)
+    : DEFAULT_MAX_CONVERSATIONS;
   const list = Array.from(byId.values()).map(item => ({ ...item, convSvcSupported }));
   list.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return list.slice(0, 500);
+  return list.slice(0, maxConvs);
 }
 
 async function listConversations(conn, options = {}) {
@@ -588,61 +995,142 @@ async function listConversations(conn, options = {}) {
   }));
 }
 
+function setRawTrajectoryMemo(key, value) {
+  if (_rawTrajectoryMemo.has(key)) _rawTrajectoryMemo.delete(key);
+  _rawTrajectoryMemo.set(key, value);
+  while (_rawTrajectoryMemo.size > 16) {
+    const oldestKey = _rawTrajectoryMemo.keys().next().value;
+    if (oldestKey === undefined) break;
+    _rawTrajectoryMemo.delete(oldestKey);
+  }
+}
+
 async function fetchFullConversationData(conn, id, summary, options = {}) {
-  const head = await callLsMethod(conn, 'GetCascadeTrajectory', {
-    cascadeId: id,
-    trajectoryVerbosity: 1
-  }, options);
+  const memoKey = `${conn.origin}|${id}`;
+  const memo = !options.hardRefresh ? _rawTrajectoryMemo.get(memoKey) : null;
 
-  const trajectory = head?.trajectory || {};
-  const steps = Array.isArray(trajectory.steps) ? trajectory.steps.slice() : [];
-  const gmRows = Array.isArray(trajectory.generatorMetadata) ? trajectory.generatorMetadata.slice() : [];
+  let steps = null;
+  let gmRows = null;
+  let headStatus = summary?.status || null;
+  let headMod = summary?.lastModifiedTime || null;
+  let headTm = null;
 
-  const totalSteps = Number(head?.numTotalSteps ?? summary?.stepCount ?? steps.length);
-  const totalGm = Number(head?.numTotalGeneratorMetadata ?? gmRows.length);
+  if (
+    memo &&
+    Array.isArray(memo.steps) &&
+    Array.isArray(memo.gmRows) &&
+    memo.steps.length > 0 &&
+    memo.gmRows.length > 0 &&
+    (summary?.stepCount == null || Number(summary.stepCount) >= memo.steps.length)
+  ) {
+    const stepStart = Math.max(0, memo.steps.length - 2);
+    const gmStart = Math.max(0, memo.gmRows.length - 2);
+    try {
+      const [stPage, gmPage] = await Promise.all([
+        callLsMethod(conn, 'GetCascadeTrajectorySteps', {
+          cascadeId: id,
+          stepOffset: stepStart,
+          trajectoryVerbosity: 1
+        }, options),
+        callLsMethod(conn, 'GetCascadeTrajectoryGeneratorMetadata', {
+          cascadeId: id,
+          generatorMetadataOffset: gmStart,
+          includeMessages: false
+        }, options)
+      ]);
+      if (Array.isArray(stPage?.steps) && Array.isArray(gmPage?.generatorMetadata)) {
+        const tailSteps = stPage.steps.slice();
+        while (Number(summary?.stepCount || 0) > (stepStart + tailSteps.length)) {
+          const prevLen = tailSteps.length;
+          const nextPage = await callLsMethod(conn, 'GetCascadeTrajectorySteps', {
+            cascadeId: id,
+            stepOffset: stepStart + tailSteps.length,
+            trajectoryVerbosity: 1
+          }, options);
+          const batch = Array.isArray(nextPage?.steps) ? nextPage.steps : [];
+          if (!batch.length) break;
+          tailSteps.push(...batch);
+          if (tailSteps.length <= prevLen) break;
+        }
+        const tailGm = gmPage.generatorMetadata.slice();
+        const combinedStepsLen = stepStart + tailSteps.length;
+        const combinedGmLen = gmStart + tailGm.length;
+        if (combinedStepsLen >= memo.steps.length && combinedGmLen >= memo.gmRows.length) {
+          steps = [...memo.steps.slice(0, stepStart), ...tailSteps];
+          gmRows = [...memo.gmRows.slice(0, gmStart), ...tailGm];
+          headTm = memo.trajectoryMetadata || null;
+        }
+      }
+    } catch {}
+  }
 
-  const loadRemainingSteps = async () => {
-    while (steps.length < totalSteps) {
-      const prev = steps.length;
-      const page = await callLsMethod(conn, 'GetCascadeTrajectorySteps', {
-        cascadeId: id,
-        stepOffset: prev,
-        trajectoryVerbosity: 1
-      }, options);
-      const batch = Array.isArray(page?.steps) ? page.steps : [];
-      if (!batch.length) break;
-      steps.push(...batch);
-      if (steps.length <= prev) break;
-    }
-  };
+  if (!steps || !gmRows) {
+    const head = await callLsMethod(conn, 'GetCascadeTrajectory', {
+      cascadeId: id,
+      trajectoryVerbosity: 1
+    }, options);
 
-  const loadRemainingGm = async () => {
-    while (gmRows.length < totalGm) {
-      const prev = gmRows.length;
-      const page = await callLsMethod(conn, 'GetCascadeTrajectoryGeneratorMetadata', {
-        cascadeId: id,
-        generatorMetadataOffset: prev,
-        includeMessages: false
-      }, options);
-      const batch = Array.isArray(page?.generatorMetadata) ? page.generatorMetadata : [];
-      if (!batch.length) break;
-      gmRows.push(...batch);
-      if (gmRows.length <= prev) break;
-    }
-  };
+    const trajectory = head?.trajectory || {};
+    steps = Array.isArray(trajectory.steps) ? trajectory.steps.slice() : [];
+    gmRows = Array.isArray(trajectory.generatorMetadata) ? trajectory.generatorMetadata.slice() : [];
+    headStatus = head?.status || headStatus;
+    headMod = head?.lastModifiedTime || headMod;
+    headTm = head?.trajectory?.metadata || null;
 
-  await Promise.all([loadRemainingSteps(), loadRemainingGm()]);
+    const totalSteps = Number(head?.numTotalSteps ?? summary?.stepCount ?? steps.length);
+    const totalGm = Number(head?.numTotalGeneratorMetadata ?? gmRows.length);
 
-  const mergedTm = (summary?.trajectoryMetadata || head?.trajectory?.metadata)
-    ? { ...(summary?.trajectoryMetadata || {}), ...(head?.trajectory?.metadata || {}) }
+    const loadRemainingSteps = async () => {
+      while (steps.length < totalSteps) {
+        const prev = steps.length;
+        const page = await callLsMethod(conn, 'GetCascadeTrajectorySteps', {
+          cascadeId: id,
+          stepOffset: prev,
+          trajectoryVerbosity: 1
+        }, options);
+        const batch = Array.isArray(page?.steps) ? page.steps : [];
+        if (!batch.length) break;
+        steps.push(...batch);
+        if (steps.length <= prev) break;
+      }
+    };
+
+    const loadRemainingGm = async () => {
+      while (gmRows.length < totalGm) {
+        const prev = gmRows.length;
+        const page = await callLsMethod(conn, 'GetCascadeTrajectoryGeneratorMetadata', {
+          cascadeId: id,
+          generatorMetadataOffset: prev,
+          includeMessages: false
+        }, options);
+        const batch = Array.isArray(page?.generatorMetadata) ? page.generatorMetadata : [];
+        if (!batch.length) break;
+        gmRows.push(...batch);
+        if (gmRows.length <= prev) break;
+      }
+    };
+
+    await Promise.all([loadRemainingSteps(), loadRemainingGm()]);
+  }
+
+  if (headStatus === 'CASCADE_RUN_STATUS_RUNNING' || memo) {
+    setRawTrajectoryMemo(memoKey, {
+      steps,
+      gmRows,
+      trajectoryMetadata: headTm
+    });
+  }
+
+  const mergedTm = (summary?.trajectoryMetadata || headTm)
+    ? { ...(summary?.trajectoryMetadata || {}), ...(headTm || {}) }
     : undefined;
 
   return computeConversationInsights(
     {
       ...summary,
       ...(mergedTm ? { trajectoryMetadata: mergedTm } : {}),
-      status: head?.status || summary?.status,
-      lastModifiedTime: head?.lastModifiedTime || summary?.lastModifiedTime
+      status: headStatus || summary?.status,
+      lastModifiedTime: headMod || summary?.lastModifiedTime
     },
     steps,
     gmRows,
@@ -692,7 +1180,8 @@ function extractCallsAndMetaForLedger(convRecords = []) {
     }
 
     for (const [dk, bucket] of Object.entries(rec.byDay || {})) {
-      for (const c of Array.isArray(bucket?.calls) ? bucket.calls : []) {
+      for (const rawC of Array.isArray(bucket?.calls) ? bucket.calls : []) {
+        const c = Array.isArray(rawC) ? hydrateCallFromDisk(rawC, dk) : rawC;
         if (!c || !c.callId || seenCallIds.has(c.callId)) continue;
         seenCallIds.add(c.callId);
         calls.push({
@@ -779,6 +1268,16 @@ function buildLedgerConversationRecord(cid, rawCalls = [], trajMeta = null) {
         callCount: 0,
         costUsd: 0,
         pricedCalls: 0,
+        steps: 0,
+        timing: {
+          waitSec: 0, modelCalls: 0,
+          thinkingSec: 0, thinkingBlocks: 0,
+          responseSec: 0, responseBlocks: 0,
+          toolArgsSec: 0, toolArgBlocks: 0,
+          toolExecSec: 0, toolExecCount: 0,
+          otherSec: 0, activeDurationSec: 0,
+          outputTokens: 0, streamingSec: 0
+        },
         calls: []
       };
     }
@@ -790,11 +1289,17 @@ function buildLedgerConversationRecord(cid, rawCalls = [], trajMeta = null) {
     dm.cacheWrite += cacheWriteTokens;
     dm.totalOutput += outputTokens;
     dm.callCount += 1;
+    dm.timing.modelCalls += 1;
+    dm.timing.outputTokens += outputTokens;
     if (costInfo.priced && costInfo.costUsd !== null) {
       dm.costUsd += costInfo.costUsd;
       dm.pricedCalls += 1;
     }
     dm.calls.push(enriched);
+  }
+  const ledgerDayKeys = Object.keys(byDay).sort();
+  if (ledgerDayKeys.length > 0) {
+    byDay[ledgerDayKeys[ledgerDayKeys.length - 1]].steps = Number(trajMeta?.stepCount || enrichedCalls.length);
   }
 
   if (!enrichedCalls.length) return null;
@@ -902,12 +1407,77 @@ function getCachedRecordsForHost(cacheEntries, host) {
   return out;
 }
 
-async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries, childrenByRootCache, syncBudgetMs, errors }) {
+function canReuseCachedRecord(cached, item, { nowMs, force, hardRefresh, runningCacheTtlMs }) {
+  if (hardRefresh || !cached?.record) return false;
+  const { summary, fromLs, hasKnownStepCount, diskMtimeMs, diskSize, isSideQuestion } = item;
+  const stepCount = Number(summary.stepCount ?? 0);
+  const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
+  const status = String(summary.status || '');
+  const isRunningOrWasRunning = status === 'CASCADE_RUN_STATUS_RUNNING' || cached?.status === 'CASCADE_RUN_STATUS_RUNNING';
+
+  const diskChanged = fromLs !== false
+    ? Boolean(diskSize && cached?.diskSize && cached.diskSize !== diskSize)
+    : Boolean(diskMtimeMs && cached?.diskMtimeMs && (cached.diskMtimeMs !== diskMtimeMs || cached.diskSize !== diskSize));
+  if (diskChanged) return false;
+
+  const runningFresh = !isRunningOrWasRunning || (
+    !force &&
+    Number.isFinite(cached?.cachedAt) &&
+    (nowMs - cached.cachedAt) < runningCacheTtlMs
+  );
+  if (!runningFresh) return false;
+
+  if (isSideQuestion && !lastModifiedTime) {
+    if (diskMtimeMs && cached?.diskMtimeMs) {
+      return cached.diskMtimeMs === diskMtimeMs && cached.diskSize === diskSize;
+    }
+    return !force;
+  }
+
+  const modMatches = cached?.lastModifiedTime === lastModifiedTime ||
+    Boolean(cached?.summaryLastModifiedTime && cached.summaryLastModifiedTime === lastModifiedTime);
+  const statusMatches = cached?.status === status ||
+    Boolean(cached?.summaryStatus && cached.summaryStatus === status);
+
+  const lsCacheHit = fromLs !== false &&
+    modMatches &&
+    statusMatches &&
+    (!hasKnownStepCount || cached?.stepCount === stepCount);
+  const diskCacheHit = fromLs === false &&
+    diskMtimeMs &&
+    cached?.diskMtimeMs === diskMtimeMs &&
+    cached?.diskSize === diskSize;
+
+  return Boolean(lsCacheHit || diskCacheHit);
+}
+
+function getChildItemsSignature(items) {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  return items
+    .map(c => `${c?.id || ''}:${c?.state?.runState || ''}:${c?.state?.updateTime || ''}`)
+    .sort()
+    .join('|');
+}
+
+function shouldReuseChildrenCache(cachedChildren, parentRec, { force, hardRefresh, nowMs = Date.now(), runningCacheTtlMs = RUNNING_CACHE_TTL_MS }) {
+  if (hardRefresh || !cachedChildren || !Array.isArray(cachedChildren.items)) return false;
+  if (force && parentRec._refetched) return false;
+  const isRunningParent = parentRec.status === 'CASCADE_RUN_STATUS_RUNNING';
+  const hasRunningChild = cachedChildren.items.some(
+    ch => ch?.state?.runState === 'RUN_STATE_RUNNING' || ch?.state?.runState === 'RUN_STATE_CANCELLING'
+  );
+  if (isRunningParent || hasRunningChild) {
+    return !force && Number.isFinite(cachedChildren.cachedAt) && (nowMs - cachedChildren.cachedAt) < runningCacheTtlMs;
+  }
+  return cachedChildren.lastModifiedTime === parentRec.lastModifiedTime;
+}
+
+async function syncRemoteSshHost({ host, force, hardRefresh, stateDir, options, cacheEntries, childrenByRootCache, syncBudgetMs, errors }) {
   const prefix = `remote:${host}:`;
   const ttlKey = `${stateDir}|${host}`;
   const cachedRecords = getCachedRecordsForHost(cacheEntries, host);
   const lastAt = _lastRemoteSyncAt.get(ttlKey) || 0;
-  if (!force && cachedRecords.length > 0 && (Date.now() - lastAt) < REMOTE_SYNC_TTL_MS) {
+  if (!force && !hardRefresh && cachedRecords.length > 0 && (Date.now() - lastAt) < REMOTE_SYNC_TTL_MS) {
     return {
       host,
       ok: true,
@@ -919,14 +1489,17 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
     };
   }
 
-  let tunnel = null;
+  const runningCacheTtlMs = Number.isFinite(Number(options.runningCacheTtlMs))
+    ? Number(options.runningCacheTtlMs)
+    : RUNNING_CACHE_TTL_MS;
+  const openedTunnels = [];
   let cacheDirty = false;
   let pending = 0;
   try {
     const probe = await probeRemoteHost(host, options);
     const hubs = Array.isArray(probe?.hubs) ? probe.hubs : [];
-    const hub = hubs[0] || null;
-    if (!hub || !hub.httpPort || !hub.csrfToken) {
+    const liveHubs = hubs.filter(h => (h?.httpPort || h?.httpsPort) && h?.csrfToken).slice(0, 3);
+    if (liveHubs.length === 0) {
       if (cachedRecords.length > 0) {
         return { host, ok: true, status: 'cached', count: cachedRecords.length, pending: 0, records: cachedRecords, cacheDirty: false };
       }
@@ -935,36 +1508,56 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
       return { host, ok: false, status: 'offline', count: 0, pending: 0, error: msg, records: [], cacheDirty: false };
     }
 
-    tunnel = await openSshPortForward(host, hub.httpPort, options);
-    const remoteConn = { origin: tunnel.origin, csrfToken: hub.csrfToken, source: `ssh:${host}` };
     const preloadedDiskMap = buildPreloadedDiskMap(probe.diskConversations || []);
-    const summaries = await listConversationSummaries(remoteConn, {
-      ...options,
-      disableDiskScan: true,
-      preloadedDiskMap
-    });
+    const hubSessions = [];
+    for (const h of liveHubs) {
+      const targetPort = h.httpPort || h.httpsPort;
+      const protocol = h.httpPort ? 'http' : 'https';
+      try {
+        const t = await openSshPortForward(host, targetPort, { ...options, protocol });
+        openedTunnels.push(t);
+        hubSessions.push({
+          conn: { origin: t.origin, csrfToken: h.csrfToken, source: `ssh:${host}` },
+          hub: h
+        });
+      } catch {}
+    }
+
+    if (hubSessions.length === 0) {
+      throw new Error(`SSH ${host} 端口转发建立失败`);
+    }
+
+    const mergedById = new Map();
+    const connByCid = new Map();
+    let convSvcSupported = false;
+    for (let hi = 0; hi < hubSessions.length; hi++) {
+      const hs = hubSessions[hi];
+      const hubSummaries = await listConversationSummaries(hs.conn, {
+        ...options,
+        force,
+        disableDiskScan: true,
+        preloadedDiskMap: hi === 0 ? preloadedDiskMap : new Map()
+      });
+      if (hubSummaries.some(s => s.convSvcSupported)) convSvcSupported = true;
+      for (const item of hubSummaries) {
+        const prev = mergedById.get(item.id);
+        if (!prev || (item.mtimeMs || 0) > (prev.mtimeMs || 0) || (item.fromLs && !prev.fromLs)) {
+          mergedById.set(item.id, item);
+          connByCid.set(item.id, hs.conn);
+        }
+      }
+    }
+    const primaryRemoteConn = hubSessions[0].conn;
+    const summaries = Array.from(mergedById.values()).sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
 
     const hits = [];
     const toFetch = [];
+    const nowMs = Date.now();
     for (const item of summaries) {
-      const { id, summary, fromLs, hasKnownStepCount, diskMtimeMs, diskSize } = item;
+      const { id, summary } = item;
       const cKey = `${prefix}${id}`;
-      const stepCount = Number(summary.stepCount ?? 0);
-      const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
-      const status = String(summary.status || '');
       const cached = cacheEntries[cKey];
-      const isRunning = status === 'CASCADE_RUN_STATUS_RUNNING';
-
-      const lsCacheHit = fromLs !== false &&
-        cached?.lastModifiedTime === lastModifiedTime &&
-        cached?.status === status &&
-        (!hasKnownStepCount || cached?.stepCount === stepCount);
-      const diskCacheHit = fromLs === false &&
-        diskMtimeMs &&
-        cached?.diskMtimeMs === diskMtimeMs &&
-        cached?.diskSize === diskSize;
-
-      if (!force && cached?.record && (lsCacheHit || diskCacheHit)) {
+      if (canReuseCachedRecord(cached, item, { nowMs, force, hardRefresh, runningCacheTtlMs })) {
         hits.push({
           ...cached.record,
           isRemote: true,
@@ -981,7 +1574,7 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
     const startMs = Date.now();
     let cursor = 0;
     let fetchedPass = 0;
-    const concurrency = Math.min(4, toFetch.length);
+    const concurrency = Math.min(8, toFetch.length);
     await Promise.all(Array.from({ length: concurrency }, async () => {
       while (cursor < toFetch.length) {
         if (fetchedPass > 0 && syncBudgetMs > 0 && (Date.now() - startMs) >= syncBudgetMs) break;
@@ -989,9 +1582,11 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
         const { id, summary, diskMtimeMs, diskSize } = toFetch[idx];
         const cKey = `${prefix}${id}`;
         const cached = cacheEntries[cKey];
+        const useConn = connByCid.get(id) || primaryRemoteConn;
         try {
-          const rec = await fetchFullConversationData(remoteConn, id, summary, {
+          const rec = await fetchFullConversationData(useConn, id, summary, {
             ...options,
+            hardRefresh,
             isRemote: true,
             remoteHost: host
           });
@@ -999,6 +1594,9 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
             stepCount: Number(rec?.steps ?? summary.stepCount ?? 0),
             lastModifiedTime: String(rec?.lastModifiedTime || summary.lastModifiedTime || ''),
             status: String(rec?.status || summary.status || ''),
+            ...(summary?.lastModifiedTime ? { summaryLastModifiedTime: String(summary.lastModifiedTime) } : {}),
+            ...(summary?.status ? { summaryStatus: String(summary.status) } : {}),
+            cachedAt: Date.now(),
             ...(diskMtimeMs ? { diskMtimeMs, diskSize } : {}),
             record: rec
           };
@@ -1015,7 +1613,8 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
 
     pending += Math.max(0, toFetch.length - cursor);
     const records = [...hits, ...fetched.filter(Boolean)];
-    // Preserve cached records not in the latest top 500 if any existed previously
+    const refetchedSet = new Set(fetched.filter(Boolean).map(r => r.id));
+    // Preserve cached records not in the latest slice if any existed previously on disk
     const seenIds = new Set(records.map(r => r.id));
     for (const oldRec of cachedRecords) {
       if (!seenIds.has(oldRec.id) && preloadedDiskMap.has(oldRec.id)) {
@@ -1024,55 +1623,117 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
       }
     }
 
-    // Discover remote subagent children when ConversationService is supported
-    const convSvcSupported = summaries.some(s => s.convSvcSupported);
-    if (convSvcSupported && (syncBudgetMs <= 0 || (Date.now() - startMs) < syncBudgetMs)) {
-      const rootCandidates = records.filter(r => !r.isSubagent && r.hasSubagentCalls);
-      await runWithConcurrency(rootCandidates, 4, async rootRec => {
-        const rootKey = `${prefix}${rootRec.id}`;
-        const cachedChildren = childrenByRootCache[rootKey];
-        let childItems = null;
-        if (!force && cachedChildren && cachedChildren.lastModifiedTime === rootRec.lastModifiedTime && Array.isArray(cachedChildren.items)) {
-          childItems = cachedChildren.items;
-        } else {
-          const got = await listAllConversationsViaService(remoteConn, {
-            ...options,
-            includeArchived: true,
-            parentConversationId: rootRec.id
-          });
-          if (Array.isArray(got)) {
-            childItems = got;
-            childrenByRootCache[rootKey] = { lastModifiedTime: rootRec.lastModifiedTime, items: got };
-            cacheDirty = true;
+    // Recursive BFS subagent & side-question discovery on remote host (depth <= 4)
+    if (syncBudgetMs <= 0 || (Date.now() - startMs) < syncBudgetMs) {
+      const queriedParents = new Set();
+      let frontier = records.slice();
+      for (let depth = 0; depth < 4 && frontier.length > 0; depth++) {
+        if (syncBudgetMs > 0 && (Date.now() - startMs) >= syncBudgetMs) break;
+        const nextItems = [];
+        for (const rec of frontier) {
+          for (const sqId of Array.isArray(rec.sideQuestionCascadeIds) ? rec.sideQuestionCascadeIds : []) {
+            if (!sqId || !UUID_RE.test(sqId) || seenIds.has(sqId)) continue;
+            seenIds.add(sqId);
+            const disk = preloadedDiskMap.get(sqId) || null;
+            const sq = disk?.sqliteMeta || null;
+            nextItems.push({
+              id: sqId,
+              isSideQuestion: true,
+              fromLs: true,
+              hasKnownStepCount: false,
+              diskMtimeMs: disk?.diskMtimeMs || null,
+              diskSize: disk?.diskSize || null,
+              summary: {
+                trajectoryId: sqId,
+                ...(sq?.lastModifiedTime ? { lastModifiedTime: sq.lastModifiedTime } : {}),
+                ...(sq?.status ? { status: sq.status } : {}),
+                ...(disk?.annotation ? { annotations: disk.annotation } : {})
+              },
+              ownerConn: connByCid.get(rec.id) || primaryRemoteConn
+            });
           }
         }
-        for (const ch of Array.isArray(childItems) ? childItems : []) {
-          if (!ch?.id || !UUID_RE.test(ch.id) || seenIds.has(ch.id)) continue;
-          seenIds.add(ch.id);
-          const chKey = `${prefix}${ch.id}`;
-          const chSummary = buildSummaryFromConversationItem(ch, null);
+        if (convSvcSupported) {
+          const parentsToQuery = frontier.filter(r => r.hasSubagentCalls && !queriedParents.has(r.id));
+          await runWithConcurrency(parentsToQuery, 4, async parentRec => {
+            queriedParents.add(parentRec.id);
+            const rootKey = `${prefix}${parentRec.id}`;
+            const cachedChildren = childrenByRootCache[rootKey];
+            const useConn = connByCid.get(parentRec.id) || primaryRemoteConn;
+            let childItems = null;
+            if (shouldReuseChildrenCache(cachedChildren, { ...parentRec, _refetched: refetchedSet.has(parentRec.id) }, { force, hardRefresh, nowMs: Date.now(), runningCacheTtlMs })) {
+              childItems = cachedChildren.items;
+            } else {
+              const got = await listAllConversationsViaService(useConn, {
+                ...options,
+                includeArchived: true,
+                parentConversationId: parentRec.id
+              });
+              if (Array.isArray(got)) {
+                childItems = got;
+                const stripped = got.map(stripConvItemForCache);
+                const sigChanged = !cachedChildren ||
+                  cachedChildren.lastModifiedTime !== parentRec.lastModifiedTime ||
+                  getChildItemsSignature(cachedChildren.items) !== getChildItemsSignature(stripped);
+                childrenByRootCache[rootKey] = {
+                  lastModifiedTime: parentRec.lastModifiedTime,
+                  cachedAt: Date.now(),
+                  items: stripped
+                };
+                if (sigChanged) cacheDirty = true;
+              }
+            }
+            for (const ch of Array.isArray(childItems) ? childItems : []) {
+              if (!ch?.id || !UUID_RE.test(ch.id) || seenIds.has(ch.id)) continue;
+              seenIds.add(ch.id);
+              const disk = preloadedDiskMap.get(ch.id) || null;
+              nextItems.push({
+                id: ch.id,
+                fromLs: true,
+                hasKnownStepCount: false,
+                diskMtimeMs: disk?.diskMtimeMs || null,
+                diskSize: disk?.diskSize || null,
+                summary: buildSummaryFromConversationItem(ch, null),
+                ownerConn: useConn
+              });
+            }
+          });
+        }
+        if (nextItems.length === 0) break;
+        const nextWaveRecords = [];
+        await runWithConcurrency(nextItems, 8, async item => {
+          const chKey = `${prefix}${item.id}`;
           const cachedCh = cacheEntries[chKey];
-          if (!force && cachedCh?.record && cachedCh.lastModifiedTime === String(chSummary.lastModifiedTime || '')) {
-            records.push({ ...cachedCh.record, isRemote: true, remoteHost: host });
+          if (canReuseCachedRecord(cachedCh, item, { nowMs: Date.now(), force, hardRefresh, runningCacheTtlMs })) {
+            const r = { ...cachedCh.record, isRemote: true, remoteHost: host };
+            records.push(r);
+            nextWaveRecords.push(r);
           } else {
             try {
-              const chRec = await fetchFullConversationData(remoteConn, ch.id, chSummary, {
+              const chRec = await fetchFullConversationData(item.ownerConn || primaryRemoteConn, item.id, item.summary, {
                 ...options,
+                hardRefresh,
                 isRemote: true,
                 remoteHost: host
               });
               cacheEntries[chKey] = {
                 stepCount: Number(chRec?.steps ?? 0),
-                lastModifiedTime: String(chRec?.lastModifiedTime || chSummary.lastModifiedTime || ''),
-                status: String(chRec?.status || chSummary.status || ''),
+                lastModifiedTime: String(chRec?.lastModifiedTime || item.summary.lastModifiedTime || ''),
+                status: String(chRec?.status || item.summary.status || ''),
+                ...(item.summary?.lastModifiedTime ? { summaryLastModifiedTime: String(item.summary.lastModifiedTime) } : {}),
+                ...(item.summary?.status ? { summaryStatus: String(item.summary.status) } : {}),
+                cachedAt: Date.now(),
+                ...(item.diskMtimeMs ? { diskMtimeMs: item.diskMtimeMs, diskSize: item.diskSize } : {}),
                 record: chRec
               };
               cacheDirty = true;
               records.push(chRec);
+              nextWaveRecords.push(chRec);
             } catch {}
           }
-        }
-      });
+        });
+        frontier = nextWaveRecords;
+      }
     }
 
     _lastRemoteSyncAt.set(ttlKey, Date.now());
@@ -1099,26 +1760,54 @@ async function syncRemoteSshHost({ host, force, stateDir, options, cacheEntries,
       cacheDirty
     };
   } finally {
-    if (tunnel && typeof tunnel.close === 'function') {
-      try { tunnel.close(); } catch {}
+    for (const t of openedTunnels) {
+      if (t && typeof t.close === 'function') {
+        try { t.close(); } catch {}
+      }
     }
   }
 }
 
-function mergeLedgerAndRecords(convRecords, { stateDir, disableLedgerSync = false, skipSyncOut = false }) {
+function getFilteredLedgerOutArgs(convRecords, { stateDir, changedRecords = null }) {
+  const targetList = Array.isArray(changedRecords) ? changedRecords : convRecords;
+  if (!targetList || targetList.length === 0) return { calls: [], trajectoryMeta: {} };
+  if (Array.isArray(changedRecords)) {
+    return extractCallsAndMetaForLedger(targetList);
+  }
+  let existing = null;
+  try {
+    existing = loadLedger({ stateDir })?.data || null;
+  } catch {}
+  const syncedMap = existing?.syncedTrajectories || {};
+  const needSync = targetList.filter(rec => {
+    if (!rec || rec.fromLedger) return false;
+    const prev = syncedMap[rec.id];
+    if (!prev) return true;
+    return prev.updatedAt !== (rec.lastModifiedTime || '') || Number(prev.stepCount || 0) !== Number(rec.steps || 0);
+  });
+  return needSync.length > 0 ? extractCallsAndMetaForLedger(needSync) : { calls: [], trajectoryMeta: {} };
+}
+
+function mergeLedgerAndRecords(convRecords, { stateDir, disableLedgerSync = false, skipSyncOut = false, changedRecords = null }) {
   if (disableLedgerSync) return convRecords;
 
-  // 1) Sync OUT: persist local + direct-SSH calls & trajectory metadata into usage-ledger.json
+  // 1) Sync OUT: persist only newly changed (or unsynced) local + direct-SSH calls & trajectory metadata into usage-ledger.json
+  let outCallsApplied = null;
+  let ledgerChangedOnOut = false;
   if (!skipSyncOut) {
     try {
-      const { calls: outCalls, trajectoryMeta } = extractCallsAndMetaForLedger(convRecords);
+      const { calls: outCalls, trajectoryMeta } = getFilteredLedgerOutArgs(convRecords, { stateDir, changedRecords });
       if (outCalls.length > 0 || Object.keys(trajectoryMeta).length > 0) {
-        recordCallsToLedger(outCalls, { stateDir, trajectoryMeta });
+        const writeRes = recordCallsToLedger(outCalls, { stateDir, trajectoryMeta });
+        if (writeRes?.changed) {
+          ledgerChangedOnOut = true;
+          outCallsApplied = outCalls;
+        }
       }
     } catch {}
   }
 
-  // 2) Sync IN: pull calls & remote markers from usage-ledger.json (e.g. capsule SSH sessions)
+  // 2) Sync IN: pull calls & remote markers from usage-ledger.json (cached index by ledger ref & sizes)
   let ledger = null;
   try {
     ledger = loadLedger({ stateDir })?.data || null;
@@ -1130,17 +1819,74 @@ function mergeLedgerAndRecords(convRecords, { stateDir, disableLedgerSync = fals
   const ledgerMetaMap = ledger.syncedTrajectories && typeof ledger.syncedTrajectories === 'object'
     ? ledger.syncedTrajectories
     : {};
-  const callsByCid = new Map();
-  for (const [callId, entry] of Object.entries(ledger.calls || {})) {
-    if (!entry || typeof entry !== 'object') continue;
-    const explicitCid = typeof entry.conversationId === 'string' && UUID_RE.test(entry.conversationId.trim())
-      ? entry.conversationId.trim()
-      : null;
-    const m = !explicitCid ? String(callId).match(/^([a-f\d-]{36})(?:#|$)/i) : null;
-    const cid = explicitCid || m?.[1] || null;
-    if (!cid) continue;
-    if (!callsByCid.has(cid)) callsByCid.set(cid, []);
-    callsByCid.get(cid).push({ ...entry, callId });
+  const callKeysCount = Object.keys(ledger.calls || {}).length;
+  const metaKeysCount = Object.keys(ledgerMetaMap).length;
+  const prevIdx = _ledgerIndexMemo.get(stateDir);
+
+  if (ledgerChangedOnOut) {
+    if (
+      prevIdx &&
+      prevIdx.ledgerRef === ledger &&
+      Array.isArray(changedRecords) &&
+      changedRecords.length > 0 &&
+      changedRecords.length <= 16
+    ) {
+      const changedCids = new Set(changedRecords.map(r => r?.id).filter(Boolean));
+      const newCallsByCid = new Map();
+      for (const c of outCallsApplied || []) {
+        if (!c || !c.callId || !c.conversationId) continue;
+        const entry = ledger.calls?.[c.callId];
+        if (!entry) continue;
+        if (!newCallsByCid.has(c.conversationId)) newCallsByCid.set(c.conversationId, new Map());
+        newCallsByCid.get(c.conversationId).set(c.callId, [c.callId, entry]);
+      }
+      for (const cid of changedCids) {
+        const merged = new Map();
+        for (const pair of prevIdx.callsByCid.get(cid) || []) {
+          const cidKey = pair?.[0];
+          if (cidKey && ledger.calls?.[cidKey]) {
+            merged.set(cidKey, [cidKey, ledger.calls[cidKey]]);
+          }
+        }
+        const added = newCallsByCid.get(cid);
+        if (added) {
+          for (const [k, v] of added.entries()) merged.set(k, v);
+        }
+        prevIdx.callsByCid.set(cid, Array.from(merged.values()));
+        prevIdx.synthCache.delete(cid);
+      }
+      prevIdx.callKeysCount = callKeysCount;
+      prevIdx.metaKeysCount = metaKeysCount;
+    } else {
+      _ledgerIndexMemo.delete(stateDir);
+    }
+  }
+
+  const cachedIdx = _ledgerIndexMemo.get(stateDir);
+  let callsByCid;
+  let synthCache;
+  if (cachedIdx && cachedIdx.ledgerRef === ledger && cachedIdx.callKeysCount === callKeysCount && cachedIdx.metaKeysCount === metaKeysCount) {
+    callsByCid = cachedIdx.callsByCid;
+    synthCache = cachedIdx.synthCache;
+  } else {
+    callsByCid = new Map();
+    for (const [callId, entry] of Object.entries(ledger.calls || {})) {
+      if (!entry || typeof entry !== 'object') continue;
+      const explicitCid = typeof entry.conversationId === 'string' && UUID_RE.test(entry.conversationId.trim())
+        ? entry.conversationId.trim()
+        : null;
+      const m = !explicitCid ? String(callId).match(/^([a-f\d-]{36})(?:#|$)/i) : null;
+      const cid = explicitCid || m?.[1] || null;
+      if (!cid) continue;
+      let arr = callsByCid.get(cid);
+      if (!arr) {
+        arr = [];
+        callsByCid.set(cid, arr);
+      }
+      arr.push([callId, entry]);
+    }
+    synthCache = new Map();
+    _ledgerIndexMemo.set(stateDir, { ledgerRef: ledger, callKeysCount, metaKeysCount, callsByCid, synthCache });
   }
 
   const byId = new Map();
@@ -1148,8 +1894,11 @@ function mergeLedgerAndRecords(convRecords, { stateDir, disableLedgerSync = fals
     if (!rec || !rec.id) continue;
     const meta = ledgerMetaMap[rec.id];
     const cidCalls = callsByCid.get(rec.id) || [];
-    const ledgerRemote = Boolean(meta?.isRemote || cidCalls.some(c => c?.isRemote));
-    const ledgerHost = String(meta?.remoteHost || cidCalls.find(c => c?.remoteHost)?.remoteHost || '').trim();
+    const ledgerRemote = Boolean(meta?.isRemote || cidCalls.some(([, e]) => e?.isRemote));
+    const ledgerHostEntry = ledgerRemote && !rec.remoteHost
+      ? cidCalls.find(([, e]) => e?.remoteHost)?.[1]?.remoteHost
+      : '';
+    const ledgerHost = String(meta?.remoteHost || ledgerHostEntry || '').trim();
     const enriched = (!rec.isRemote && ledgerRemote)
       ? { ...rec, isRemote: true, remoteHost: rec.remoteHost || ledgerHost || 'SSH Remote' }
       : rec;
@@ -1157,10 +1906,15 @@ function mergeLedgerAndRecords(convRecords, { stateDir, disableLedgerSync = fals
   }
 
   // Synthesize ledger-only sessions (e.g., capsule-recorded SSH Remote sessions when SSH direct sync isn't active)
-  for (const [cid, cidCalls] of callsByCid.entries()) {
+  for (const [cid, cidCallPairs] of callsByCid.entries()) {
     if (byId.has(cid)) continue;
-    const meta = ledgerMetaMap[cid] || null;
-    const rec = buildLedgerConversationRecord(cid, cidCalls, meta);
+    let rec = synthCache.get(cid);
+    if (rec === undefined) {
+      const meta = ledgerMetaMap[cid] || null;
+      const materializedCalls = cidCallPairs.map(([callId, entry]) => ({ ...entry, callId }));
+      rec = buildLedgerConversationRecord(cid, materializedCalls, meta) || null;
+      synthCache.set(cid, rec);
+    }
     if (rec) byId.set(cid, rec);
   }
 
@@ -1198,11 +1952,46 @@ async function fetchInsightsOverview(args = {}, options = {}) {
   const dateFilter = typeof args.dateFilter === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(args.dateFilter)
     ? args.dateFilter
     : null;
+  const startDate = typeof args.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(args.startDate)
+    ? args.startDate
+    : null;
+  const endDate = typeof args.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(args.endDate)
+    ? args.endDate
+    : null;
   const force = Boolean(args.force);
+  const hardRefresh = Boolean(args.hardRefresh || options.hardRefresh);
+  const runningCacheTtlMs = Number.isFinite(Number(options.runningCacheTtlMs))
+    ? Number(options.runningCacheTtlMs)
+    : RUNNING_CACHE_TTL_MS;
+  const knownDatasetRev = typeof args.knownDatasetRev === 'string' ? args.knownDatasetRev.trim() : '';
   const errors = [];
 
+  let conn = resolveLsConnection(options);
+  const refreshAuth = async () => {
+    const fresh = resolveLsConnection({ ...options, preferDaemon: true }) || resolveLsConnection(options);
+    if (fresh) conn = fresh;
+    return fresh;
+  };
+  let quotaErr = null;
+  let quotaPromise = conn
+    ? collectQuotaSummary(conn.origin, { csrfToken: conn.csrfToken, refreshAuth, force }).catch(err => {
+        quotaErr = err;
+        return null;
+      })
+    : Promise.resolve(null);
+
+  const lsTrajCacheKey = conn ? `${conn.origin}|${options.conversationsDir || options.antigravityDir || 'default'}` : '';
+  const hasCachedLsTraj = Boolean(conn && !force && !options.disableLsTrajCache && _lsTrajectoriesCache.has(lsTrajCacheKey));
+  let prefetchedTrajPromise = (conn && !hasCachedLsTraj)
+    ? callLsMethod(conn, 'GetAllCascadeTrajectories', {}, options)
+    : null;
+  if (prefetchedTrajPromise) {
+    // Prevent unhandledRejection if local read throws synchronously before await
+    prefetchedTrajPromise.catch(() => null);
+  }
+
   const cachePath = path.join(stateDir, 'insights-cache.json');
-  const rawCache = readInsightsCacheSync(cachePath);
+  const rawCache = await readInsightsCacheAsync(cachePath);
   const cacheValid = rawCache?.version === INSIGHTS_CACHE_VERSION;
   const cacheEntries = cacheValid && rawCache?.entries && typeof rawCache.entries === 'object'
     ? rawCache.entries
@@ -1211,17 +2000,26 @@ async function fetchInsightsOverview(args = {}, options = {}) {
     ? rawCache.childrenByRoot
     : {};
 
-  let conn = resolveLsConnection(options);
+  // Warm ledger into memory while GetAllCascadeTrajectories HTTP request is in flight
+  if (conn && options.disableLedgerSync !== true) {
+    try { loadLedger({ stateDir }); } catch {}
+  }
+
   let summaries = [];
   if (conn) {
     try {
-      summaries = await listConversationSummaries(conn, { ...options, force });
+      summaries = await listConversationSummaries(conn, { ...options, force, prefetchedTrajPromise });
     } catch (err) {
       const altConn = resolveLsConnection({ ...options, preferDaemon: conn.source === 'env' });
       if (altConn && (altConn.origin !== conn.origin || altConn.csrfToken !== conn.csrfToken)) {
         try {
-          summaries = await listConversationSummaries(altConn, { ...options, force });
           conn = altConn;
+          quotaErr = null;
+          quotaPromise = collectQuotaSummary(conn.origin, { csrfToken: conn.csrfToken, refreshAuth, force }).catch(qErr => {
+            quotaErr = qErr;
+            return null;
+          });
+          summaries = await listConversationSummaries(altConn, { ...options, force });
         } catch (err2) {
           errors.push(err2?.message || String(err2));
         }
@@ -1235,29 +2033,18 @@ async function fetchInsightsOverview(args = {}, options = {}) {
 
   let cacheDirty = false;
   let convRecords = [];
+  const changedRecords = [];
   let pendingCount = 0;
 
   if (conn && summaries.length > 0) {
     const cacheHits = [];
     const toFetch = [];
+    const nowMs = Date.now();
 
-    const classifyItem = item => {
-      const { id, summary, fromLs, hasKnownStepCount, diskMtimeMs, diskSize } = item;
-      const stepCount = Number(summary.stepCount ?? 0);
-      const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
-      const status = String(summary.status || '');
+    for (const item of summaries) {
+      const { id, summary } = item;
       const cached = cacheEntries[id];
-
-      const lsCacheHit = fromLs !== false &&
-        cached?.lastModifiedTime === lastModifiedTime &&
-        cached?.status === status &&
-        (!hasKnownStepCount || cached?.stepCount === stepCount);
-      const diskCacheHit = fromLs === false &&
-        diskMtimeMs &&
-        cached?.diskMtimeMs === diskMtimeMs &&
-        cached?.diskSize === diskSize;
-
-      if (!force && cached?.record && (lsCacheHit || diskCacheHit)) {
+      if (canReuseCachedRecord(cached, item, { nowMs, force, hardRefresh, runningCacheTtlMs })) {
         const syncedRecord = {
           ...cached.record,
           archived: Boolean(summary?.annotations?.archived ?? cached.record.archived),
@@ -1267,10 +2054,6 @@ async function fetchInsightsOverview(args = {}, options = {}) {
       } else {
         toFetch.push(item);
       }
-    };
-
-    for (const item of summaries) {
-      classifyItem(item);
     }
 
     const syncBudgetMs = Number.isFinite(Number(options.syncBudgetMs))
@@ -1281,7 +2064,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
       let cursor = 0;
       let fetchedThisPass = 0;
       const fetchedRecords = new Array(items.length);
-      const concurrency = Math.min(4, items.length);
+      const concurrency = Math.min(8, items.length);
       const runners = Array.from({ length: concurrency }, async () => {
         while (cursor < items.length) {
           if (fetchedThisPass > 0 && syncBudgetMs > 0 && (Date.now() - fetchStartMs) >= syncBudgetMs) {
@@ -1294,27 +2077,21 @@ async function fetchInsightsOverview(args = {}, options = {}) {
           const status = String(summary.status || '');
           const cached = cacheEntries[id];
           try {
-            const record = await fetchFullConversationData(conn, id, summary, options);
+            const record = await fetchFullConversationData(conn, id, summary, { ...options, hardRefresh });
             cacheEntries[id] = {
               stepCount: Number(record?.steps ?? stepCount),
               lastModifiedTime: String(record?.lastModifiedTime || lastModifiedTime),
               status: String(record?.status || status),
+              ...(lastModifiedTime ? { summaryLastModifiedTime: lastModifiedTime } : {}),
+              ...(status ? { summaryStatus: status } : {}),
+              cachedAt: Date.now(),
               ...(diskMtimeMs ? { diskMtimeMs, diskSize } : {}),
               record
             };
             cacheDirty = true;
             fetchedThisPass++;
             fetchedRecords[idx] = record;
-            if (fetchedThisPass % 8 === 0) {
-              try {
-                writeInsightsCacheSync(cachePath, {
-                  version: INSIGHTS_CACHE_VERSION,
-                  entries: cacheEntries,
-                  childrenByRoot: childrenByRootCache
-                });
-                cacheDirty = false;
-              } catch {}
-            }
+            changedRecords.push(record);
           } catch (err) {
             if (cached?.record) {
               fetchedRecords[idx] = cached.record;
@@ -1331,96 +2108,121 @@ async function fetchInsightsOverview(args = {}, options = {}) {
       };
     };
 
+    const refetchedSet = new Set();
     if (toFetch.length > 0) {
       const primaryRes = await fetchBatch(toFetch);
       pendingCount += primaryRes.pending;
+      for (const r of primaryRes.records) refetchedSet.add(r.id);
       convRecords = [...cacheHits, ...primaryRes.records];
     } else {
       convRecords = cacheHits;
     }
 
-    // Discover historical child/subagent sessions via ConversationService for root conversations that spawned subagents
+    // Recursive BFS discovery of historical/grandchild subagent & side-question sessions (depth <= 4)
     const convSvcSupported = summaries.some(s => s.convSvcSupported);
-    if (convSvcSupported && (syncBudgetMs <= 0 || (Date.now() - fetchStartMs) < syncBudgetMs)) {
+    if (syncBudgetMs <= 0 || (Date.now() - fetchStartMs) < syncBudgetMs) {
       const loadedIds = new Set(convRecords.map(r => r.id));
-      const rootCandidates = convRecords.filter(r => !r.isSubagent && r.hasSubagentCalls);
-      const childSummaryQueue = [];
+      const queriedParents = new Set();
+      let diskMapForSide = null;
+      let frontier = convRecords.slice();
 
-      await runWithConcurrency(rootCandidates, 4, async rootRec => {
-        const cachedRootChildren = childrenByRootCache[rootRec.id];
-        let childItems = null;
-        if (
-          !force &&
-          cachedRootChildren &&
-          cachedRootChildren.lastModifiedTime === rootRec.lastModifiedTime &&
-          Array.isArray(cachedRootChildren.items)
-        ) {
-          childItems = cachedRootChildren.items;
-        } else {
-          const fetched = await listAllConversationsViaService(conn, {
-            ...options,
-            includeArchived: true,
-            parentConversationId: rootRec.id
-          });
-          if (Array.isArray(fetched)) {
-            childItems = fetched;
-            childrenByRootCache[rootRec.id] = {
-              lastModifiedTime: rootRec.lastModifiedTime,
-              items: fetched
-            };
-            cacheDirty = true;
-          }
-        }
-        if (Array.isArray(childItems)) {
-          for (const ch of childItems) {
-            if (!ch?.id || !UUID_RE.test(ch.id) || loadedIds.has(ch.id)) continue;
-            loadedIds.add(ch.id);
+      for (let depth = 0; depth < 4 && frontier.length > 0; depth++) {
+        if (syncBudgetMs > 0 && (Date.now() - fetchStartMs) >= syncBudgetMs) break;
+        const childSummaryQueue = [];
+
+        for (const rec of frontier) {
+          for (const sqId of Array.isArray(rec.sideQuestionCascadeIds) ? rec.sideQuestionCascadeIds : []) {
+            if (!sqId || !UUID_RE.test(sqId) || loadedIds.has(sqId)) continue;
+            loadedIds.add(sqId);
+            if (!diskMapForSide && !options.disableDiskScan) {
+              diskMapForSide = discoverDiskConversations(options);
+            }
+            const disk = diskMapForSide?.get(sqId) || null;
+            const sq = disk?.sqliteMeta || null;
             childSummaryQueue.push({
-              id: ch.id,
+              id: sqId,
+              isSideQuestion: true,
               fromLs: true,
               hasKnownStepCount: false,
-              summary: buildSummaryFromConversationItem(ch, null)
+              diskMtimeMs: disk?.diskMtimeMs || null,
+              diskSize: disk?.diskSize || null,
+              summary: {
+                trajectoryId: sqId,
+                ...(sq?.lastModifiedTime ? { lastModifiedTime: sq.lastModifiedTime } : {}),
+                ...(sq?.status ? { status: sq.status } : {}),
+                ...(disk?.annotation ? { annotations: disk.annotation } : {})
+              }
             });
           }
         }
-      });
 
-      if (childSummaryQueue.length > 0) {
+        if (convSvcSupported) {
+          const parentsToQuery = frontier.filter(r => r.hasSubagentCalls && !queriedParents.has(r.id));
+          await runWithConcurrency(parentsToQuery, 4, async parentRec => {
+            queriedParents.add(parentRec.id);
+            const cachedChildren = childrenByRootCache[parentRec.id];
+            let childItems = null;
+            if (shouldReuseChildrenCache(cachedChildren, { ...parentRec, _refetched: refetchedSet.has(parentRec.id) }, { force, hardRefresh, nowMs: Date.now(), runningCacheTtlMs })) {
+              childItems = cachedChildren.items;
+            } else {
+              const fetched = await listAllConversationsViaService(conn, {
+                ...options,
+                includeArchived: true,
+                parentConversationId: parentRec.id
+              });
+              if (Array.isArray(fetched)) {
+                childItems = fetched;
+                const stripped = fetched.map(stripConvItemForCache);
+                const sigChanged = !cachedChildren ||
+                  cachedChildren.lastModifiedTime !== parentRec.lastModifiedTime ||
+                  getChildItemsSignature(cachedChildren.items) !== getChildItemsSignature(stripped);
+                childrenByRootCache[parentRec.id] = {
+                  lastModifiedTime: parentRec.lastModifiedTime,
+                  cachedAt: Date.now(),
+                  items: stripped
+                };
+                if (sigChanged) cacheDirty = true;
+              }
+            }
+            if (Array.isArray(childItems)) {
+              for (const ch of childItems) {
+                if (!ch?.id || !UUID_RE.test(ch.id) || loadedIds.has(ch.id)) continue;
+                loadedIds.add(ch.id);
+                childSummaryQueue.push({
+                  id: ch.id,
+                  fromLs: true,
+                  hasKnownStepCount: false,
+                  summary: buildSummaryFromConversationItem(ch, null)
+                });
+              }
+            }
+          });
+        }
+
+        if (childSummaryQueue.length === 0) break;
+
         const childHits = [];
         const childToFetch = [];
+        const childNowMs = Date.now();
         for (const item of childSummaryQueue) {
-          const { id, summary } = item;
-          const lastModifiedTime = String(summary.lastModifiedTime || summary.createdTime || '');
-          const status = String(summary.status || '');
-          const cached = cacheEntries[id];
-          if (
-            !force &&
-            cached?.record &&
-            cached?.lastModifiedTime === lastModifiedTime &&
-            cached?.status === status
-          ) {
+          const cached = cacheEntries[item.id];
+          if (canReuseCachedRecord(cached, item, { nowMs: childNowMs, force, hardRefresh, runningCacheTtlMs })) {
             childHits.push(cached.record);
           } else {
             childToFetch.push(item);
           }
         }
         convRecords.push(...childHits);
+        const nextFrontier = [...childHits];
         if (childToFetch.length > 0) {
           const childRes = await fetchBatch(childToFetch);
           pendingCount += childRes.pending;
+          for (const r of childRes.records) refetchedSet.add(r.id);
           convRecords.push(...childRes.records);
+          nextFrontier.push(...childRes.records);
         }
+        frontier = nextFrontier;
       }
-    }
-
-    if (cacheDirty) {
-      try {
-        writeInsightsCacheSync(cachePath, {
-          version: INSIGHTS_CACHE_VERSION,
-          entries: cacheEntries,
-          childrenByRoot: childrenByRootCache
-        });
-      } catch {}
     }
   } else if (Object.keys(cacheEntries).length > 0) {
     convRecords = Object.entries(cacheEntries)
@@ -1442,6 +2244,7 @@ async function fetchInsightsOverview(args = {}, options = {}) {
       const res = await syncRemoteSshHost({
         host,
         force,
+        hardRefresh,
         stateDir,
         options,
         cacheEntries,
@@ -1449,7 +2252,12 @@ async function fetchInsightsOverview(args = {}, options = {}) {
         syncBudgetMs,
         errors
       });
-      if (res.cacheDirty) cacheDirty = true;
+      if (res.cacheDirty) {
+        cacheDirty = true;
+        for (const rRec of res.records || []) {
+          if (rRec && !rRec.fromLedger) changedRecords.push(rRec);
+        }
+      }
       pendingCount += Number(res.pending || 0);
       remoteSyncStatus.push({
         host: res.host,
@@ -1461,7 +2269,6 @@ async function fetchInsightsOverview(args = {}, options = {}) {
       for (const rRec of res.records || []) {
         if (!rRec || !rRec.id) continue;
         if (existingIds.has(rRec.id)) {
-          // Prefer SSH remote attribution when the remote record is fresher or already tracked remotely
           const idx = convRecords.findIndex(x => x.id === rRec.id);
           if (idx !== -1 && (Date.parse(rRec.lastModifiedTime || '') || 0) >= (Date.parse(convRecords[idx].lastModifiedTime || '') || 0)) {
             convRecords[idx] = rRec;
@@ -1472,41 +2279,37 @@ async function fetchInsightsOverview(args = {}, options = {}) {
         }
       }
     }
-    if (cacheDirty) {
-      try {
-        writeInsightsCacheSync(cachePath, {
-          version: INSIGHTS_CACHE_VERSION,
-          entries: cacheEntries,
-          childrenByRoot: childrenByRootCache
-        });
-      } catch {}
-    }
   }
 
-  // Bidirectional sync with usage-ledger.json (local + capsule SSH Remote sessions)
-  const skipLedgerSyncOut = !cacheDirty && !force && !configuredRemoteHosts.length && _ledgerSyncedOnce.has(stateDir);
+  if (cacheDirty) {
+    _cacheRevByStateDir.set(stateDir, (_cacheRevByStateDir.get(stateDir) || 0) + 1);
+    scheduleInsightsCacheWrite(
+      cachePath,
+      {
+        version: INSIGHTS_CACHE_VERSION,
+        entries: cacheEntries,
+        childrenByRoot: childrenByRootCache
+      },
+      options
+    );
+  }
+
+  // Bidirectional sync with usage-ledger.json (incremental sync-out + cached index sync-in)
+  const syncedOnce = _ledgerSyncedOnce.has(stateDir);
+  const skipLedgerSyncOut = syncedOnce && changedRecords.length === 0 && !hardRefresh;
   convRecords = mergeLedgerAndRecords(convRecords, {
     stateDir,
     disableLedgerSync: options.disableLedgerSync === true,
-    skipSyncOut: skipLedgerSyncOut
+    skipSyncOut: skipLedgerSyncOut,
+    changedRecords: syncedOnce ? changedRecords : null
   });
   if (options.disableLedgerSync !== true) {
     _ledgerSyncedOnce.add(stateDir);
   }
 
-  const refreshAuth = async () => {
-    const fresh = resolveLsConnection({ ...options, preferDaemon: true }) || resolveLsConnection(options);
-    if (fresh) conn = fresh;
-    return fresh;
-  };
-
-  let quota = null;
-  if (conn) {
-    try {
-      quota = await collectQuotaSummary(conn.origin, { csrfToken: conn.csrfToken, refreshAuth, force });
-    } catch (err) {
-      errors.push(`额度采集失败: ${err?.message || err}`);
-    }
+  const quota = await quotaPromise;
+  if (quotaErr) {
+    errors.push(`额度采集失败: ${quotaErr?.message || quotaErr}`);
   }
 
   let externalCalls = [];
@@ -1514,11 +2317,67 @@ async function fetchInsightsOverview(args = {}, options = {}) {
     externalCalls = readExternalUsageLog({ stateDir });
   } catch {}
 
-  const { overview, dataset: overviewDataset } = buildOverviewAndDataset(convRecords, {
-    range,
-    dateFilter,
-    externalCalls
-  });
+  const availableSshHosts = listSshConfigHosts(options);
+  const ok = Boolean((conn || convRecords.length > 0) && errors.every(e => !e.includes('Language Server')));
+
+  const todayKey = formatLocalDateKey(Date.now());
+  const cacheRev = _cacheRevByStateDir.get(stateDir) || 0;
+  const ledgerIdx = _ledgerIndexMemo.get(stateDir);
+  const ledgerSig = ledgerIdx ? `${ledgerIdx.callKeysCount}:${ledgerIdx.metaKeysCount}` : '0:0';
+  const extLastId = externalCalls.length ? (externalCalls[externalCalls.length - 1]?.callId || '') : '';
+  const extSig = `${externalCalls.length}:${extLastId}`;
+  const datasetRev = `${cacheRev}|${convRecords.length}|${ledgerSig}|${extSig}|${todayKey}`;
+
+  if (knownDatasetRev && knownDatasetRev === datasetRev && !force && !hardRefresh) {
+    return {
+      payload: {
+        ok,
+        unchanged: true,
+        datasetRev,
+        version: PROJECT_VERSION,
+        lsSource: conn?.source || null,
+        activeConversationId: null,
+        availableSshHosts,
+        remoteSyncStatus,
+        syncStatus: {
+          total: summaries.length,
+          loaded: convRecords.length,
+          pending: pendingCount
+        },
+        quota,
+        settings,
+        errors,
+        fetchedAt: Date.now()
+      },
+      summaryText: '上下文洞察无新增变更'
+    };
+  }
+
+  const dsMemo = _datasetMemo.get(stateDir);
+  let overviewDataset = null;
+  let overview = null;
+  if (dsMemo && dsMemo.rev === datasetRev && !force && !hardRefresh) {
+    overviewDataset = dsMemo.dataset;
+    overview = aggregateFromCompactDataset(overviewDataset, {
+      range,
+      dateFilter,
+      startDate,
+      endDate,
+      todayKey
+    });
+  } else {
+    const built = buildOverviewAndDataset(convRecords, {
+      range,
+      dateFilter,
+      startDate,
+      endDate,
+      todayKey,
+      externalCalls
+    });
+    overview = built.overview;
+    overviewDataset = built.dataset;
+    _datasetMemo.set(stateDir, { rev: datasetRev, dataset: overviewDataset });
+  }
 
   const activeConversationId = pickActiveConversationId(
     overview.conversations,
@@ -1526,10 +2385,9 @@ async function fetchInsightsOverview(args = {}, options = {}) {
     options.defaultConversationId || env.ANTIGRAVITY_CONVERSATION_ID
   );
 
-  const ok = Boolean((conn || convRecords.length > 0) && errors.every(e => !e.includes('Language Server')));
-  const availableSshHosts = listSshConfigHosts(options);
   const payload = {
     ok,
+    datasetRev,
     version: PROJECT_VERSION,
     lsSource: conn?.source || null,
     activeConversationId,
@@ -1589,8 +2447,11 @@ function buildFallbackDetailScan(cid, cachedRecord, ledgerData) {
   if (!rec) return null;
 
   const calls = [];
-  for (const bucket of Object.values(rec.byDay || {})) {
-    for (const c of bucket?.calls || []) calls.push(c);
+  for (const [dk, bucket] of Object.entries(rec.byDay || {})) {
+    for (const rawC of bucket?.calls || []) {
+      const c = Array.isArray(rawC) ? hydrateCallFromDisk(rawC, dk) : rawC;
+      if (c) calls.push(c);
+    }
   }
   const sessionModels = summarizeModelUsage(calls);
   const sessionCache = summarizeCacheReadStats(calls);
@@ -1647,7 +2508,7 @@ async function fetchConversationDetail(conversationId, options = {}) {
   };
 
   const cachePath = path.join(stateDir, 'insights-cache.json');
-  const rawCache = readInsightsCacheSync(cachePath);
+  const rawCache = await readInsightsCacheAsync(cachePath);
   const entries = rawCache?.version === INSIGHTS_CACHE_VERSION && rawCache?.entries ? rawCache.entries : {};
   let cachedRec = entries[cid]?.record || null;
   if (!cachedRec) {
@@ -1728,10 +2589,22 @@ function updateSettingsFromApp(args = {}, options = {}) {
 }
 
 function clearCachesForTest() {
+  for (const pending of _pendingCacheWrites.values()) {
+    if (pending?.timer) clearTimeout(pending.timer);
+  }
+  _pendingCacheWrites.clear();
   _lastRemoteSyncAt.clear();
   _insightsCacheMem.clear();
   _convSvcCache.clear();
   _ledgerSyncedOnce.clear();
+  _pbtxtCache.clear();
+  _sqliteSummariesCache.clear();
+  _diskScanMemo.clear();
+  _lsTrajectoriesCache.clear();
+  _rawTrajectoryMemo.clear();
+  _ledgerIndexMemo.clear();
+  _datasetMemo.clear();
+  _cacheRevByStateDir.clear();
 }
 
 module.exports = {
@@ -1747,5 +2620,6 @@ module.exports = {
   fetchDashboardData: fetchInsightsOverview,
   fetchConversationDetail,
   updateSettingsFromApp,
+  flushAllPendingCacheWritesSync,
   clearCachesForTest
 };

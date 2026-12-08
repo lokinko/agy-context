@@ -17,7 +17,11 @@
         <button class="pill-btn active" id="btn-clear-date" type="button" hidden></button>
       </div>
       <div class="topbar-right">
-        <span class="date-range-pill" id="date-range-pill">— → —</span>
+        <div class="date-range-pill date-range-picker" id="date-range-pill" title="选择开始与结束日期筛选用量">
+          <input class="date-input" id="date-start" type="date" aria-label="开始日期" />
+          <span class="date-sep">→</span>
+          <input class="date-input" id="date-end" type="date" aria-label="结束日期" />
+        </div>
         <div class="seg-tabs" role="group" aria-label="时间范围">
           <button class="seg-tab" id="range-today" data-range="today" type="button">今天</button>
           <button class="seg-tab" id="range-7d" data-range="7d" type="button">近 7 天</button>
@@ -224,6 +228,11 @@
       </div>
 
       <div class="project-pills" id="project-pills"></div>
+      <div class="project-drill-bar" id="project-drill-bar" hidden>
+        <button class="pill-btn" id="btn-back-projects" type="button">← 返回项目概览</button>
+        <span class="drill-proj-title" id="drill-proj-title"></span>
+        <span class="muted-note drill-proj-stats" id="drill-proj-stats"></span>
+      </div>
       <div class="sessions-grid" id="sessions-grid"></div>
     </section>
   </div>

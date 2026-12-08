@@ -529,6 +529,7 @@ function resolveLatestAndCalls(gmRows, id, session, options = {}) {
   const steps = Array.isArray(options.steps) ? options.steps : null;
   const fallbackDate = options.fallbackDate || null;
   const calls = [];
+  const usedCallIds = new Set();
   for (let i = 0; i < gmRows.length; i++) {
     const row = gmRows[i];
     const rawIdx = row?.stepIndices?.[0] ?? row?.stepIndex ?? row?.step_index;
@@ -537,7 +538,13 @@ function resolveLatestAndCalls(gmRows, id, session, options = {}) {
       : null;
     const stepDate = resolveStepDate(steps, sIdx, fallbackDate);
     const c = parseGeneratorCall(row, id, i, { fallbackDate: stepDate });
-    if (c) calls.push(c);
+    if (c) {
+      if (usedCallIds.has(c.callId)) {
+        c.callId = `${c.callId}#g${i}`;
+      }
+      usedCallIds.add(c.callId);
+      calls.push(c);
+    }
   }
 
   let latestIdx = -1;
@@ -968,7 +975,15 @@ async function loadTrajectoryStepsAndGm(call, id, inc, force, isSuperseded) {
     const expGm = Number(head.numTotalGeneratorMetadata ?? 0);
     const headMod = head.lastModifiedTime || null;
     const headStatus = head.status || null;
-    if (!force && expSteps === inc.rawSteps.length && expGm === inc.rawGmRows.length && headMod === inc.lastModifiedTime && headStatus === inc.cascadeStatus) {
+    if (
+      !force &&
+      headStatus !== 'CASCADE_RUN_STATUS_RUNNING' &&
+      headMod !== null &&
+      expSteps === inc.rawSteps.length &&
+      expGm === inc.rawGmRows.length &&
+      headMod === inc.lastModifiedTime &&
+      headStatus === inc.cascadeStatus
+    ) {
       return { unchangedResult: inc.result };
     }
     if (inc.rawSteps.length > 0 && expSteps >= inc.rawSteps.length && expGm >= inc.rawGmRows.length) {
@@ -1058,7 +1073,12 @@ async function collect(origin, id, options = {}) {
 
   const previous = conversations.get(key);
   if (previous?.pending && !options.force) return previous.pending;
-  if (!options.force && previous?.result && Date.now() - previous.at < CACHE_TTL_MS) {
+  if (
+    !options.force &&
+    previous?.result &&
+    previous.result.cascadeStatus !== 'CASCADE_RUN_STATUS_RUNNING' &&
+    Date.now() - previous.at < CACHE_TTL_MS
+  ) {
     return previous.result;
   }
 

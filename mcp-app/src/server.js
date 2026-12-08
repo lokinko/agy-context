@@ -125,7 +125,11 @@ function createContextViewerServer(options = {}) {
       inputSchema: {
         range: z.enum(['today', '7d', '30d', 'all']).optional(),
         dateFilter: z.string().optional(),
-        force: z.boolean().optional()
+        startDate: z.string().optional(),
+        endDate: z.string().optional(),
+        force: z.boolean().optional(),
+        hardRefresh: z.boolean().optional(),
+        knownDatasetRev: z.string().optional()
       },
       _meta: {
         ui: {

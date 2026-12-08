@@ -14,6 +14,7 @@
   --uncached: #3b82f6;
   --write: #a855f7;
   --output: #f59e0b;
+  --proj-accent: #818cf8;
   --track: rgba(128, 128, 128, 0.18);
 }
 
@@ -25,6 +26,7 @@ html[data-theme="light"] {
   --fg: var(--color-text-primary, #0f172a);
   --muted: var(--color-text-secondary, #64748b);
   --border: var(--color-border-primary, rgba(15, 23, 42, 0.1));
+  --proj-accent: #4f46e5;
   --track: rgba(15, 23, 42, 0.08);
 }
 
@@ -144,6 +146,39 @@ button, input, select {
   border-color: rgba(245, 158, 11, 0.35);
   background: rgba(245, 158, 11, 0.1);
   font-weight: 600;
+}
+
+.date-range-picker {
+  gap: 4px;
+  padding: 0 8px;
+}
+.date-range-picker.active {
+  border-color: rgba(59, 130, 246, 0.55);
+  background: rgba(59, 130, 246, 0.12);
+  color: var(--fg);
+}
+.date-input {
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 0;
+  width: 102px;
+  outline: none;
+  cursor: pointer;
+  color-scheme: light dark;
+}
+.date-input::-webkit-calendar-picker-indicator {
+  cursor: pointer;
+  opacity: 0.7;
+  margin-left: 1px;
+}
+.date-sep {
+  font-size: 10.5px;
+  color: var(--muted);
+  user-select: none;
 }
 
 .seg-tabs {
@@ -833,6 +868,26 @@ button, input, select {
   font-weight: 600;
 }
 
+.project-drill-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--card-2);
+  border: 1px solid var(--border);
+}
+.drill-proj-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.drill-proj-stats {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .sessions-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -885,6 +940,45 @@ button, input, select {
 }
 .session-card.is-remote {
   border-left: 3px solid #0ea5e9;
+}
+.session-card.project-card {
+  border-top: 2px solid rgba(99, 102, 241, 0.7);
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.07) 0%, var(--card) 48%);
+}
+.session-card.project-card:hover {
+  border-color: rgba(99, 102, 241, 0.85);
+}
+.pc-folder-ico {
+  margin-right: 4px;
+}
+.pc-count-badge {
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--proj-accent);
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.12);
+}
+.pc-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pc-footer-txt {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pc-enter-hint {
+  flex-shrink: 0;
+  color: var(--proj-accent);
+  font-weight: 600;
 }
 
 .remote-summary-pill {
@@ -982,6 +1076,9 @@ button, input, select {
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--card-2);
+}
+.sc-proj.sc-proj-none {
+  border-style: dashed;
 }
 
 .sc-sub-badge {
